@@ -448,6 +448,10 @@ impl PluginView {
             }
             Some((ix, Ok(_))) => ix,
         };
+        if editor.read(cx).doc.locked {
+            self.error = Some(crate::editor::LOCKED.into());
+            return cx.notify();
+        }
         let format = if format == "pdb" { StructureFormat::Pdb } else { StructureFormat::Mmcif };
         let stem = format!("{}_{}", target.name(), self.plugin.id());
         let name = format!("{} ({})", target.name(), self.plugin.manifest.name);
@@ -512,9 +516,9 @@ impl PluginView {
         let Subject::Region(r) = &self.subject else { return Err("not a region".into()) };
         let changed = || format!("{} has changed since the plugin ran, so its features no longer line up. Run it again.", r.name());
         if r.whole {
-            // The whole sequence: rotating it, or adding bases at its ends, would move
-            // where the features go, so it must be exactly as it was.
-            return if doc.seq.as_slice() == r.bases.as_slice() { Ok(0) } else { Err(changed()) };
+            // The whole sequence: rotating it, changing its topology, or adding bases at its
+            // ends would move where the features go, so it must be exactly as it was.
+            return if doc.seq.as_slice() == r.bases.as_slice() && doc.circular == r.circular { Ok(0) } else { Err(changed()) };
         }
         match doc.locks().iter().find(|l| l.id == self.id) {
             Some(l) if l.bases(&doc.seq) == r.bases => Ok(l.start),
@@ -576,6 +580,10 @@ impl PluginView {
             .collect();
         if features.is_empty() {
             return;
+        }
+        if editor.read(cx).doc.locked {
+            self.error = Some(crate::editor::LOCKED.into());
+            return cx.notify();
         }
         let n = features.len();
         editor.update(cx, |ed, cx| {

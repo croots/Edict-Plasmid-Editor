@@ -89,6 +89,16 @@ mod tests {
     }
 
     #[test]
+    fn arrowheads_are_at_the_end_past_the_origin() {
+        let heads = |strand| {
+            let l = compute(100, &[feat(vec![(80, 100), (0, 20)], strand)], 10);
+            l.pieces.iter().flatten().filter(|p| p.head).map(|p| (p.start, p.end)).collect::<Vec<_>>()
+        };
+        assert_eq!(heads(1), vec![(10, 20)]);
+        assert_eq!(heads(-1), vec![(80, 90)]);
+    }
+
+    #[test]
     fn splits_features_across_rows_and_packs_lanes() {
         let feats = vec![feat(vec![(5, 25)], 1), feat(vec![(8, 12)], -1), feat(vec![(12, 15)], 1)];
         let l = compute(40, &feats, 10);

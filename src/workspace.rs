@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    actions, div, prelude::*, px, uniform_list, App, Context, Entity, FocusHandle, Hsla, KeyBinding, MouseButton,
+    actions, div, ExternalPaths, prelude::*, px, uniform_list, App, Context, Entity, FocusHandle, Hsla, KeyBinding, MouseButton,
     PathPromptOptions, PromptLevel, ScrollStrategy, SharedString, UniformListScrollHandle, Window,
 };
 
@@ -19,7 +19,7 @@ use crate::tasks::{self, TaskStatus};
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{self, ThemeEntry, ThemeSource};
 
-actions!(edict, [NewFile, OpenQueued, OpenFile, OpenFolder, Save, SaveAs, ExportAs, CloseTab, OpenSettings, About, Dismiss, Quit, ToggleFullScreen]);
+actions!(edict, [NewFile, OpenQueued, OpenFile, OpenFolder, Save, SaveAs, ExportAs, CloseTab, Find, FindNext, FindPrevious, OpenSettings, About, Dismiss, Quit, ToggleFullScreen]);
 
 /// A document a pane wants opened in a new tab.
 pub struct NewDocument {
@@ -54,6 +54,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("secondary-shift-o", OpenFolder, None),
         KeyBinding::new("secondary-e", ExportAs, app),
         KeyBinding::new("secondary-w", CloseTab, app),
+        KeyBinding::new("secondary-f", Find, app),
+        KeyBinding::new("f3", FindNext, app),
+        KeyBinding::new("shift-f3", FindPrevious, app),
+        KeyBinding::new("secondary-g", FindNext, app),
+        KeyBinding::new("secondary-shift-g", FindPrevious, app),
         KeyBinding::new("secondary-,", OpenSettings, None),
         KeyBinding::new("secondary-q", Quit, app),
         KeyBinding::new("escape", Dismiss, Some("!Terminal")),
@@ -428,6 +433,30 @@ impl Workspace {
         }
     }
 
+    /// The editor find acts on, unless a menu or dialog is in front of it.
+    fn findable(&self, cx: &App) -> Option<Entity<SeqEditor>> {
+        let covered = self.menu_open || self.settings_open || self.about.is_some() || tasks::manager(cx).read(cx).foreground.is_some();
+        self.active_editor().filter(|_| !covered)
+    }
+
+    fn find(&mut self, _: &Find, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ed) = self.findable(cx) {
+            ed.update(cx, |ed, cx| ed.open_find(window, cx));
+        }
+    }
+
+    fn find_next(&mut self, _: &FindNext, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ed) = self.findable(cx) {
+            ed.update(cx, |ed, cx| ed.find_again(true, window, cx));
+        }
+    }
+
+    fn find_previous(&mut self, _: &FindPrevious, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(ed) = self.findable(cx) {
+            ed.update(cx, |ed, cx| ed.find_again(false, window, cx));
+        }
+    }
+
     fn close_active(&mut self, _: &CloseTab, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(a) = self.active {
             self.close(a, window, cx);
@@ -527,6 +556,22 @@ impl Workspace {
             None => window.focus(&self.focus),
         }
         cx.notify();
+    }
+
+    /// Files dropped on the window: traces and reads go to the import form for the open
+    /// sequence, anything else opens in a tab.
+    fn drop_paths(&mut self, paths: &[std::path::PathBuf], window: &mut Window, cx: &mut Context<Self>) {
+        let (reads, other): (Vec<_>, Vec<_>) = paths.iter().cloned().partition(|p| crate::seq::is_reads_file(p));
+        for p in &other {
+            self.open(p, window, cx);
+        }
+        if reads.is_empty() {
+            return;
+        }
+        match self.active_editor() {
+            Some(ed) => crate::sequencing::import::open_import(&ed, reads, cx),
+            None => self.set_notice("Open a sequence first, then drop traces or reads on it to align them".into(), cx),
+        }
     }
 
     fn set_notice(&mut self, msg: String, cx: &mut Context<Self>) {
@@ -1006,6 +1051,7 @@ impl Workspace {
             .child(item("m-export", "Export As…", k("⌘E", "Ctrl+E"), has_editor, Box::new(ExportAs)))
             .child(item("m-close", "Close Tab", k("⌘W", "Ctrl+W"), has_tab, Box::new(CloseTab)))
             .child(separator())
+            .child(item("m-find", "Find…", k("⌘F", "Ctrl+F"), has_editor, Box::new(Find)))
             .child(item("m-fullscreen", "Toggle Full Screen", k("⌃⌘F", "F11"), true, Box::new(ToggleFullScreen)))
             .child(item("m-settings", "Settings…", k("⌘,", "Ctrl+,"), true, Box::new(OpenSettings)))
             .child(item("m-about", "About…", "", true, Box::new(About)))
@@ -1593,6 +1639,7 @@ impl Render for Workspace {
             .text_color(theme::text())
             .key_context("Workspace")
             .track_focus(&self.focus)
+            .on_drop(cx.listener(|ws, paths: &ExternalPaths, window, cx| ws.drop_paths(paths.paths(), window, cx)))
             .on_action(cx.listener(Self::new_file))
             .on_action(cx.listener(Self::open_queued))
             .on_action(cx.listener(Self::open_file))
@@ -1601,6 +1648,9 @@ impl Render for Workspace {
             .on_action(cx.listener(Self::save_as))
             .on_action(cx.listener(Self::export_as))
             .on_action(cx.listener(Self::close_active))
+            .on_action(cx.listener(Self::find))
+            .on_action(cx.listener(Self::find_next))
+            .on_action(cx.listener(Self::find_previous))
             .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::open_about))
             .on_action(cx.listener(Self::dismiss))

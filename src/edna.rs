@@ -3,13 +3,15 @@
 //!
 //! ```text
 //! mimetype               first entry, stored uncompressed: MIME_TYPE
-//! manifest.json          format name + version, app version, current revision
+//! manifest.json          format name + version, app version, current revision, lock
 //! sequence.json          source of truth: sequence, topology, features, record metadata
 //! sequence.gb            GenBank copy for other tools; regenerated on save, never read
 //! history/ops.jsonl      one change per line, oldest first: {rev, time, author?, op, …}
 //! history/revisions.json save points: [{rev, time, author?, label?}]
 //! structures/index.json  attached 3D structures: [{id, name, file, format, source?}]
 //! structures/<id>.pdb    each structure's file, byte-for-byte as attached (.pdb or .cif)
+//! sequencing/<id>/…     a sequencing run: reads, traces, calls and review; see
+//!                        [`crate::seq::store`]
 //! alignments/…           reserved; see below
 //! ```
 //!
@@ -18,8 +20,8 @@
 //!   refuses files with a newer version rather than guess.
 //! - Entries a reader doesn't know are kept byte-for-byte and written back on save, so
 //!   an older build never strips data a newer one added.
-//! - The log records every change a save keeps (bases, features, structures, the
-//!   record name), and each sequence step stores the bases it inserted or removed, so
+//! - The log records every change a save keeps (bases, topology, features, structures,
+//!   the record name, the lock), and each sequence step stores the bases it inserted or removed, so
 //!   the log can be replayed backwards from `sequence.json` to any earlier revision
 //!   without checkpoints.
 //! - Anything tied to coordinates (alignments, when they arrive) records the `revision`
@@ -49,6 +51,10 @@ pub const FORMAT_VERSION: u32 = 2;
 const MAX_ENTRY_BYTES: u64 = 256 << 20;
 const MAX_TOTAL_BYTES: u64 = 1 << 30;
 const MAX_ENTRIES: usize = 10_000;
+/// Sequencing runs embed their reads, so their entries get far larger caps: these only
+/// guard against a hostile archive, and the import form warns well before them.
+const MAX_SEQ_ENTRY_BYTES: u64 = 16 << 30;
+const MAX_SEQ_TOTAL_BYTES: u64 = 64 << 30;
 
 pub fn looks_like_zip(bytes: &[u8]) -> bool {
     bytes.starts_with(b"PK\x03\x04")
@@ -160,9 +166,12 @@ pub struct SavePoint {
 pub struct Bundle {
     pub record: Seq,
     pub revision: u64,
+    /// Locked against editing.
+    pub locked: bool,
     pub history: Vec<Edit>,
     pub saves: Vec<SavePoint>,
     pub structures: Vec<Structure>,
+    pub runs: Vec<crate::seq::Run>,
     /// Entries this build doesn't understand, kept verbatim for the next save.
     pub extras: Vec<(String, Vec<u8>)>,
     /// Problems that didn't stop the file opening (a damaged history line, say).
@@ -172,9 +181,11 @@ pub struct Bundle {
 pub struct BundleRef<'a> {
     pub record: &'a Seq,
     pub revision: u64,
+    pub locked: bool,
     pub history: &'a [Edit],
     pub saves: &'a [SavePoint],
     pub structures: &'a [Structure],
+    pub runs: &'a [crate::seq::Run],
     pub extras: &'a [(String, Vec<u8>)],
 }
 
@@ -186,6 +197,8 @@ struct Manifest {
     app_version: String,
     #[serde(default)]
     revision: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    locked: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -280,6 +293,7 @@ pub fn write(b: BundleRef) -> Result<Vec<u8>> {
         format_version: FORMAT_VERSION,
         app_version: env!("CARGO_PKG_VERSION").into(),
         revision: b.revision,
+        locked: b.locked,
     };
     zip.start_file("manifest.json", deflated)?;
     zip.write_all(&serde_json::to_vec_pretty(&manifest)?)?;
@@ -328,6 +342,15 @@ pub fn write(b: BundleRef) -> Result<Vec<u8>> {
         }
     }
 
+    for run in b.runs {
+        for (name, bytes, packed) in crate::seq::store::write_run(run)? {
+            let opts = if packed { stored } else { deflated }.large_file(bytes.len() as u64 >= u32::MAX as u64);
+            zip.start_file(name.as_str(), opts)?;
+            zip.write_all(&bytes)?;
+            written.push(name);
+        }
+    }
+
     // An extra can't shadow an entry this build wrote (say, an index that failed to
     // parse on open and was kept, after a structure has since been attached).
     for (name, bytes) in b.extras.iter().filter(|(n, _)| !written.contains(n)) {
@@ -342,7 +365,7 @@ pub fn read(bytes: &[u8]) -> Result<Bundle> {
     if zip.len() > MAX_ENTRIES {
         bail!("archive has {} entries (limit {MAX_ENTRIES})", zip.len());
     }
-    let mut total = 0u64;
+    let (mut total, mut seq_total) = (0u64, 0u64);
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     for i in 0..zip.len() {
         let mut f = zip.by_index(i)?;
@@ -352,13 +375,22 @@ pub fn read(bytes: &[u8]) -> Result<Bundle> {
         let name = f.name()?.to_string();
         // Never trust the declared size: read through a cap.
         let mut buf = Vec::new();
-        (&mut f).take(MAX_ENTRY_BYTES + 1).read_to_end(&mut buf).with_context(|| format!("reading {name}"))?;
-        if buf.len() as u64 > MAX_ENTRY_BYTES {
-            bail!("{name} is larger than {} MB", MAX_ENTRY_BYTES >> 20);
+        let seq = name.starts_with(crate::seq::store::DIR);
+        let cap = if seq { MAX_SEQ_ENTRY_BYTES } else { MAX_ENTRY_BYTES };
+        (&mut f).take(cap + 1).read_to_end(&mut buf).with_context(|| format!("reading {name}"))?;
+        if buf.len() as u64 > cap {
+            bail!("{name} is larger than {} MB", cap >> 20);
         }
-        total += buf.len() as u64;
-        if total > MAX_TOTAL_BYTES {
-            bail!("archive expands to more than {} MB", MAX_TOTAL_BYTES >> 20);
+        if seq {
+            seq_total += buf.len() as u64;
+            if seq_total > MAX_SEQ_TOTAL_BYTES {
+                bail!("the sequencing data expands to more than {} GB", MAX_SEQ_TOTAL_BYTES >> 30);
+            }
+        } else {
+            total += buf.len() as u64;
+            if total > MAX_TOTAL_BYTES {
+                bail!("archive expands to more than {} MB", MAX_TOTAL_BYTES >> 20);
+            }
         }
         entries.push((name, buf));
     }
@@ -431,11 +463,16 @@ pub fn read(bytes: &[u8]) -> Result<Bundle> {
         }
     }
 
+    let loaded = crate::seq::store::read_runs(&entries);
+    claimed.extend(loaded.claimed);
+    warnings.extend(loaded.warnings);
+    let runs = loaded.runs;
+
     let extras = entries
         .into_iter()
         .filter(|(n, _)| !KNOWN.contains(&n.as_str()) && !claimed.contains(n) && safe_name(n))
         .collect();
-    Ok(Bundle { record, revision, history, saves, structures, extras, warnings })
+    Ok(Bundle { record, locked: manifest.locked, revision, history, saves, structures, runs, extras, warnings })
 }
 
 /// Entries we carry over must be plain relative paths.
@@ -575,9 +612,11 @@ mod tests {
         let bytes = write(BundleRef {
             record: &record,
             revision: 2,
+            locked: true,
             history: &history,
             saves: &saves,
             structures: &structures,
+            runs: &[],
             extras: &extras,
         })
         .unwrap();
@@ -587,6 +626,7 @@ mod tests {
         let back = read(&bytes).unwrap();
         assert!(back.warnings.is_empty());
         assert_eq!(back.revision, 2);
+        assert!(back.locked);
         assert_eq!(back.history, history);
         assert_eq!(back.saves, saves);
         assert_eq!(back.extras, extras);
@@ -631,7 +671,7 @@ mod tests {
             ("structures/old.cif".to_string(), b"data_old\n".to_vec()),
         ];
         let bundle = |structures: &[Structure], extras: &[(String, Vec<u8>)]| {
-            let b = BundleRef { record: &record, revision: 0, history: &[], saves: &[], structures, extras };
+            let b = BundleRef { record: &record, revision: 0, locked: false, history: &[], saves: &[], structures, runs: &[], extras };
             read(&write(b).unwrap()).unwrap()
         };
         let back = bundle(&[], &extras);

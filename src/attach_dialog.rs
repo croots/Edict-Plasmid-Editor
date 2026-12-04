@@ -187,6 +187,11 @@ impl AttachDialog {
     /// Attach the structure if it's new, and store the links.
     fn confirm(&mut self, cx: &mut Context<Self>) {
         let Some(rows) = self.rows.clone() else { return };
+        if self.editor.read(cx).doc.locked {
+            self.error = Some(crate::editor::LOCKED.into());
+            cx.notify();
+            return;
+        }
         if self.editor.read(cx).doc.version != self.version {
             self.error = Some("The document changed while this was open. Cancel and try again.".into());
             cx.notify();
@@ -267,9 +272,9 @@ pub fn plan(features: &[Feature], id: &str, stem: &str, rows: &[ChainRow]) -> (V
 
 /// 1-based inclusive positions, as the dialog shows them.
 fn span_text(segments: &[(usize, usize)], len: usize) -> String {
-    // A wrapped location is stored as [(0, b), (a, len)].
+    // A wrapped location is stored as [(a, len), (0, b)].
     match segments {
-        [(0, b), (a, e)] if *e == len => format!("{}–{}", thousands(a + 1), thousands(*b)),
+        [(a, e), (0, b)] if *e == len => format!("{}–{}", thousands(a + 1), thousands(*b)),
         _ => {
             let (s, e) = (segments.first().map_or(0, |s| s.0), segments.last().map_or(0, |s| s.1));
             format!("{}–{}", thousands(s + 1), thousands(e))

@@ -15,10 +15,10 @@ use gpui::{
 };
 
 use crate::editor::{EditorEvent, SeqEditor};
-use crate::history::HistoryView;
 use crate::restriction::RestrictionView;
+use crate::sequence_info::SequenceInfoView;
+use crate::sequencing::SequencingView;
 use crate::map::{DnaMap, MapMode};
-use crate::model::Format;
 use crate::structure_view::StructureView;
 use crate::terminal::TerminalView;
 use crate::theme;
@@ -79,8 +79,9 @@ enum PaneView {
     Map(Entity<DnaMap>),
     Structure(Entity<StructureView>),
     Terminal(Entity<TerminalView>),
-    History(Entity<HistoryView>),
+    Info(Entity<SequenceInfoView>),
     Restriction(Entity<RestrictionView>),
+    Sequencing(Entity<SequencingView>),
 }
 
 enum Node {
@@ -172,6 +173,14 @@ impl Node {
         }
     }
 
+    fn sequencing_leaf(&self) -> Option<usize> {
+        match self {
+            Node::Leaf { id, view: PaneView::Sequencing(_) } => Some(*id),
+            Node::Leaf { .. } => None,
+            Node::Split { a, b, .. } => a.sequencing_leaf().or_else(|| b.sequencing_leaf()),
+        }
+    }
+
     /// The pane holding the sequence editor.
     fn sequence_leaf(&self) -> usize {
         match self {
@@ -198,10 +207,12 @@ enum NewPane {
     Structure(Option<String>),
     /// A shell in the document's folder.
     Terminal,
-    /// The document's edit log.
-    History,
+    /// Topology, the lock and the edit log.
+    Info,
     /// Restriction enzymes: cut sites and digests.
     Restriction,
+    /// Sequencing runs and their variants.
+    Sequencing,
 }
 
 /// The dropdown of the split button that was clicked.
@@ -233,6 +244,7 @@ impl PaneGroup {
     pub fn new(editor: Entity<SeqEditor>, cx: &mut Context<Self>) -> Self {
         let subscription = cx.subscribe(&editor, |this, _, ev: &EditorEvent, cx| match ev {
             EditorEvent::OpenStructure(id) => this.open_structure(id, cx),
+            EditorEvent::OpenSequencing => this.open_sequencing(cx),
         });
         Self {
             editor,
@@ -276,8 +288,9 @@ impl PaneGroup {
                 cx.observe(&term, |_, _, cx| cx.notify()).detach();
                 PaneView::Terminal(term)
             }
-            NewPane::History => PaneView::History(cx.new(|cx| HistoryView::new(editor, cx))),
+            NewPane::Info => PaneView::Info(cx.new(|cx| SequenceInfoView::new(editor, cx))),
             NewPane::Restriction => PaneView::Restriction(cx.new(|cx| RestrictionView::new(editor, cx))),
+            NewPane::Sequencing => PaneView::Sequencing(cx.new(|cx| SequencingView::new(editor, cx))),
         };
         let (leaf_id, split_id) = (self.next_id, self.next_id + 1);
         self.next_id += 2;
@@ -308,6 +321,17 @@ impl PaneGroup {
         self.split(sequence, Axis::Row, NewPane::Structure(Some(id.to_string())), cx);
     }
 
+    /// Show the Sequencing pane: the existing one, else a new one below the sequence.
+    fn open_sequencing(&mut self, cx: &mut Context<Self>) {
+        if let Some(leaf) = self.root.sequencing_leaf() {
+            self.active = leaf;
+            cx.notify();
+            return;
+        }
+        let sequence = self.root.sequence_leaf();
+        self.split(sequence, Axis::Column, NewPane::Sequencing, cx);
+    }
+
     fn toggle_split_menu(&mut self, leaf: usize, axis: Axis, position: Point<Pixels>, cx: &mut Context<Self>) {
         let same = self.split_menu.as_ref().is_some_and(|m| m.leaf == leaf && m.axis == axis);
         self.split_menu = (!same).then_some(SplitMenu { leaf, axis, position });
@@ -332,8 +356,6 @@ impl PaneGroup {
         };
         let doc = &self.editor.read(cx).doc;
         let structures: Vec<(String, String)> = doc.structures.iter().map(|s| (s.id.clone(), s.name.clone())).collect();
-        // Only `.edna` keeps the edit log, so only offer it there.
-        let has_history = doc.format == Format::Native;
         let mut list = div()
             .id("split-menu")
             // Without this a press on an item also lands on whatever is beneath —
@@ -355,8 +377,9 @@ impl PaneGroup {
             }))
             .child(item(("split-map", 0), "Map".into(), NewPane::Map))
             .child(item(("split-restriction", 0), "Restriction Enzymes".into(), NewPane::Restriction))
+            .child(item(("split-sequencing", 0), "Sequencing".into(), NewPane::Sequencing))
             .child(item(("split-terminal", 0), "Terminal".into(), NewPane::Terminal))
-            .when(has_history, |l| l.child(item(("split-history", 0), "History".into(), NewPane::History)))
+            .child(item(("split-info", 0), "Sequence Info".into(), NewPane::Info))
             .child(div().h(px(1.0)).my_1().bg(theme::border()));
         if structures.is_empty() {
             list = list.child(item(("split-3d", 0), "3D Structure".into(), NewPane::Structure(None)));
@@ -589,8 +612,9 @@ impl PaneGroup {
                 "" => "TERMINAL".into(),
                 title => format!("TERMINAL · {title}").into(),
             },
-            PaneView::History(_) => "HISTORY".into(),
+            PaneView::Info(_) => "SEQUENCE INFO".into(),
             PaneView::Restriction(_) => "RESTRICTION".into(),
+            PaneView::Sequencing(_) => "SEQUENCING".into(),
         };
         let mut header = div()
             .id(("pane-header", id))
@@ -678,8 +702,9 @@ impl PaneGroup {
             PaneView::Map(map) => map.clone().into_any_element(),
             PaneView::Structure(s) => s.clone().into_any_element(),
             PaneView::Terminal(t) => t.clone().into_any_element(),
-            PaneView::History(h) => h.clone().into_any_element(),
+            PaneView::Info(i) => i.clone().into_any_element(),
             PaneView::Restriction(r) => r.clone().into_any_element(),
+            PaneView::Sequencing(s) => s.clone().into_any_element(),
         };
 
         let cell = self.leaf_bounds.clone();
@@ -744,8 +769,9 @@ impl Render for PaneGroup {
                 Some(PaneView::Sequence) => "SEQUENCE",
                 Some(PaneView::Structure(_)) => "STRUCTURE",
                 Some(PaneView::Terminal(_)) => "TERMINAL",
-                Some(PaneView::History(_)) => "HISTORY",
+                Some(PaneView::Info(_)) => "SEQUENCE INFO",
                 Some(PaneView::Restriction(_)) => "RESTRICTION",
+                Some(PaneView::Sequencing(_)) => "SEQUENCING",
                 _ => "MAP",
             };
             let hint = match d.target.map(|t| t.1) {

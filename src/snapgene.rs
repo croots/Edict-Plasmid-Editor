@@ -99,6 +99,12 @@ fn parse_features(xml: &[u8], len: usize, circular: bool) -> Result<Vec<GbFeatur
                 ranges.extend(parse_range(r, len, circular));
             }
         }
+        // Reading order, whichever way SnapGene listed them.
+        if ranges.windows(2).any(|w| w[0].1 == len && w[1].0 == 0) {
+            crate::model::order_through_origin(&mut ranges, len);
+        } else {
+            ranges.sort_unstable();
+        }
         let Some(location) = make_location(ranges, f.attribute("directionality") == Some("2")) else { continue };
         let mut qualifiers: Vec<(Cow<'static, str>, Option<String>)> = Vec::new();
         for q in f.children().filter(|n| n.has_tag_name("Q")) {

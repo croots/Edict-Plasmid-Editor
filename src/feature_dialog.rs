@@ -79,6 +79,8 @@ struct QualifierRow {
 pub struct FeatureDialog {
     /// The index of the feature being edited; None when creating one.
     editing: Option<usize>,
+    /// The edited feature's segments, kept as they are if its spans aren't changed.
+    original: Vec<(usize, usize)>,
     seq_len: usize,
     circular: bool,
     name: Entity<TextInput>,
@@ -152,6 +154,7 @@ impl FeatureDialog {
         for (s, e) in spans_from_segments(&feature.segments, doc.len(), doc.circular) {
             this.add_span(&s.to_string(), &e.to_string(), window, cx);
         }
+        this.original = feature.segments.clone();
         // The first /label is the name; every other qualifier gets a row.
         let mut qualifiers = match &feature.source {
             Some(src) => src.qualifiers.clone(),
@@ -181,6 +184,7 @@ impl FeatureDialog {
         let subscriptions = vec![cx.subscribe_in(&name, window, Self::on_input), cx.subscribe_in(&kind, window, Self::on_input)];
         Self {
             editing,
+            original: Vec::new(),
             seq_len: doc.len(),
             circular: doc.circular,
             seq: doc.seq.clone(),
@@ -321,7 +325,7 @@ impl FeatureDialog {
             let end = parse_position(&e).ok_or_else(|| format!("Span {}: end isn't a position", n + 1))?;
             spans.push((start, end));
         }
-        let segments = segments_from_spans(&spans, self.seq_len, self.circular)?;
+        let segments = segments_from_spans(&spans, &self.original, self.seq_len, self.circular)?;
 
         let mut qualifiers: Vec<(std::borrow::Cow<'static, str>, Option<String>)> = Vec::new();
         let name = text(&self.name);
@@ -669,7 +673,7 @@ impl Render for FeatureDialog {
                             .child(hint(if self.circular {
                                 "Bases, 1-based and inclusive. A start after its end runs through the origin."
                             } else {
-                                "Bases, 1-based and inclusive."
+                                "Bases, 1-based and inclusive. To run through the origin, end one span at the last base and start the next at 1."
                             })),
                     ),
             )
@@ -828,28 +832,33 @@ fn parse_position(s: &str) -> Option<usize> {
     digits.parse().ok()
 }
 
-/// Feature segments (0-based, half-open, sorted) as spans a person reads: 1-based and
-/// inclusive. On a circular sequence the two segments of a feature that runs through
-/// the origin become one span whose start is after its end, listed first.
+/// Feature segments (0-based, half-open, in reading order) as spans a person reads:
+/// 1-based and inclusive. On a circular sequence two segments that meet at the origin
+/// become one span whose start is after its end.
 pub fn spans_from_segments(segments: &[(usize, usize)], len: usize, circular: bool) -> Vec<(usize, usize)> {
-    let mut segs = segments.to_vec();
-    segs.sort_unstable();
     let mut spans = Vec::new();
-    if circular && segs.len() >= 2 && segs[0].0 == 0 && segs[segs.len() - 1].1 == len {
-        let head = segs.remove(0);
-        let tail = segs.pop().expect("two or more");
-        spans.push((tail.0 + 1, head.1));
+    let mut segs = segments.iter().copied().peekable();
+    while let Some((s, e)) = segs.next() {
+        // Only a start after the end reads back as a wrap.
+        let past = if circular && e == len { segs.next_if(|n| n.0 == 0 && n.1 <= s) } else { None };
+        spans.push((s + 1, past.map_or(e, |p| p.1)));
     }
-    spans.extend(segs.into_iter().map(|(s, e)| (s + 1, e)));
     spans
 }
 
-/// The inverse of [`spans_from_segments`], checking each span fits the sequence.
-pub fn segments_from_spans(spans: &[(usize, usize)], len: usize, circular: bool) -> Result<Vec<(usize, usize)>, String> {
+/// The inverse of [`spans_from_segments`], checking each span fits the sequence. Spans
+/// that still say `original`, the segments being edited, give it back. Changed ones
+/// that run through the origin in the order entered keep it; others are put in order.
+pub fn segments_from_spans(spans: &[(usize, usize)], original: &[(usize, usize)], len: usize, circular: bool) -> Result<Vec<(usize, usize)>, String> {
     if spans.is_empty() {
         return Err("Give the feature a location".into());
     }
+    if spans == spans_from_segments(original, len, circular) {
+        return Ok(original.to_vec());
+    }
     let mut segs = Vec::new();
+    // The feature runs through the origin, or did before it was changed.
+    let mut wraps = original.windows(2).any(|w| w[1].0 < w[0].0);
     for (n, &(start, end)) in spans.iter().enumerate() {
         let which = if spans.len() > 1 { format!("Span {}: ", n + 1) } else { String::new() };
         for p in [start, end] {
@@ -862,11 +871,26 @@ pub fn segments_from_spans(spans: &[(usize, usize)], len: usize, circular: bool)
         } else if circular {
             segs.push((start - 1, len));
             segs.push((0, end));
+            wraps = true;
         } else {
             return Err(format!("{which}start {start} is after end {end}"));
         }
     }
-    segs.sort_unstable();
+    // Entered up to the last base and then from the first: through the origin, on a
+    // plasmid whose record says linear too. The order is the only sign of it there.
+    let through = segs.windows(2).any(|w| w[0].1 == len && w[1].0 == 0);
+    let descents = segs.windows(2).filter(|w| w[1].0 < w[0].1).count();
+    if through && descents == 1 && segs[segs.len() - 1].1 <= segs[0].0 {
+        // Already in a reading order.
+        return Ok(segs);
+    }
+    // Segments that reach both ends of a circular sequence, as loading reads them.
+    wraps |= circular && segs.iter().any(|s| s.0 == 0) && segs.iter().any(|s| s.1 == len);
+    if wraps || through {
+        model::order_through_origin(&mut segs, len);
+    } else {
+        segs.sort_unstable();
+    }
     Ok(segs)
 }
 
@@ -876,21 +900,50 @@ mod tests {
 
     #[test]
     fn spans_round_trip_through_the_origin() {
-        let segs = vec![(0, 3), (5, 6), (8, 10)];
+        let segs = vec![(8, 10), (0, 3), (4, 6)];
         let spans = spans_from_segments(&segs, 10, true);
-        assert_eq!(spans, vec![(9, 3), (6, 6)]);
-        assert_eq!(segments_from_spans(&spans, 10, true).unwrap(), segs);
+        assert_eq!(spans, vec![(9, 3), (5, 6)]);
+        assert_eq!(segments_from_spans(&spans, &[], 10, true).unwrap(), segs);
+        // Starting from another exon.
+        assert_eq!(segments_from_spans(&[(5, 6), (9, 3)], &[], 10, true).unwrap(), vec![(4, 6), (8, 10), (0, 3)]);
         // Linear: the same segments are just three spans.
-        assert_eq!(spans_from_segments(&segs, 10, false), vec![(1, 3), (6, 6), (9, 10)]);
+        assert_eq!(spans_from_segments(&segs, 10, false), vec![(9, 10), (1, 3), (5, 6)]);
+        // The origin in an intron: the order survives an edit that leaves the spans, and
+        // one that changes them.
+        let split = vec![(7, 9), (1, 3)];
+        let spans = spans_from_segments(&split, 10, true);
+        assert_eq!(spans, vec![(8, 9), (2, 3)]);
+        assert_eq!(segments_from_spans(&spans, &split, 10, true).unwrap(), split);
+        assert_eq!(segments_from_spans(&[(9, 9), (2, 3)], &split, 10, true).unwrap(), vec![(8, 9), (1, 3)]);
+    }
+
+    /// A plasmid whose record says linear, as anything pasted into a new document does.
+    #[test]
+    fn spans_entered_through_the_origin_keep_their_order() {
+        let through = vec![(7377, 7391), (0, 500)];
+        let entered = [(7378, 7391), (1, 500)];
+        for circular in [false, true] {
+            // New, changed from the first span alone, and entered over the sorted order.
+            for original in [&[][..], &[(7377, 7391)], &[(0, 500), (7377, 7391)]] {
+                assert_eq!(segments_from_spans(&entered, original, 7391, circular).unwrap(), through);
+            }
+        }
+        // Once linear segments run through the end, changing a span leaves the order.
+        assert_eq!(spans_from_segments(&through, 7391, false), entered);
+        assert_eq!(segments_from_spans(&[(7378, 7391), (1, 400)], &through, 7391, false).unwrap(), vec![(7377, 7391), (0, 400)]);
+        assert_eq!(segments_from_spans(&[(1, 500), (7378, 7391)], &[], 7391, true).unwrap(), through);
+        // Exons of a linear gene are in order however they are entered.
+        assert_eq!(segments_from_spans(&[(21, 30), (1, 9)], &[], 40, false).unwrap(), vec![(0, 9), (20, 30)]);
+        assert_eq!(segments_from_spans(&[(1, 500), (7378, 7391)], &[], 7391, false).unwrap(), vec![(0, 500), (7377, 7391)]);
     }
 
     #[test]
     fn spans_are_checked() {
-        assert!(segments_from_spans(&[(0, 3)], 10, false).is_err());
-        assert!(segments_from_spans(&[(2, 11)], 10, false).is_err());
-        assert!(segments_from_spans(&[(5, 2)], 10, false).is_err());
-        assert_eq!(segments_from_spans(&[(5, 2)], 10, true).unwrap(), vec![(0, 2), (4, 10)]);
-        assert!(segments_from_spans(&[], 10, true).is_err());
+        assert!(segments_from_spans(&[(0, 3)], &[], 10, false).is_err());
+        assert!(segments_from_spans(&[(2, 11)], &[], 10, false).is_err());
+        assert!(segments_from_spans(&[(5, 2)], &[], 10, false).is_err());
+        assert_eq!(segments_from_spans(&[(5, 2)], &[], 10, true).unwrap(), vec![(4, 10), (0, 2)]);
+        assert!(segments_from_spans(&[], &[], 10, true).is_err());
         assert_eq!(parse_position(" 1,234 "), Some(1234));
     }
 

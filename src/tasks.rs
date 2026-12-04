@@ -34,6 +34,8 @@ fn limit(service: &str) -> usize {
         "ncbi" => 1,
         // Plugins mostly want the whole GPU (or all the RAM): one at a time.
         "plugin" => 1,
+        // Alignment uses every core already.
+        "align" => 1,
         _ => 4,
     }
 }
@@ -162,6 +164,11 @@ impl TaskCtx {
 
     pub fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
+    }
+
+    /// The flag Cancel sets, for work that polls it directly.
+    pub fn cancel_flag(&self) -> &AtomicBool {
+        &self.cancel
     }
 
     /// Fail with "Cancelled" if Cancel was pressed.

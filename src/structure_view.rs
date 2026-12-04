@@ -348,6 +348,12 @@ impl StructureView {
     }
 
     fn remove(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.editor.update(cx, |ed, cx| {
+            cx.notify();
+            ed.read_only()
+        }) {
+            return;
+        }
         let Some(id) = self.current.clone() else { return };
         let Some(name) = self.structures(cx).into_iter().find(|s| s.id == id).map(|s| s.name) else { return };
         let answer = window.prompt(

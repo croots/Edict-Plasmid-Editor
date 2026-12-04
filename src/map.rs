@@ -132,7 +132,11 @@ struct Geo {
     len: usize,
     /// Pixels per base along the backbone.
     k: f32,
-    lane_h: f32,
+    /// How far from the backbone each lane starts, then where the last one ends;
+    /// forward lanes, then reverse.
+    lane_v: [Vec<f32>; 2],
+    /// Linear: each placed item's label row within its lane, 0 nearest the glyph.
+    label_rows: Vec<usize>,
     /// Glyph height; circular maps shrink it when lanes run out of room.
     glyph_h: f32,
     /// Pane width, for keeping labels inside it.
@@ -184,6 +188,43 @@ fn map_label(label: &str) -> String {
     short
 }
 
+fn lane_end(lane_v: &[f32]) -> f32 {
+    lane_v.last().copied().unwrap_or(0.0)
+}
+
+/// Left edge of a linear map's label along the backbone: centred on its glyph, kept
+/// inside a pane `width` wide.
+fn linear_label_u(it: &Placed, w: f32, width: f32) -> f32 {
+    (it.center() - w / 2.0).min(width - PAD - 2.0 - w).max(2.0 - PAD)
+}
+
+fn linear_label_rows(placement: &Placement, labels: &[String], char_w: f32, width: f32) -> Vec<usize> {
+    let boxes: Vec<Option<(f32, f32)>> = placement
+        .items
+        .iter()
+        .map(|it| {
+            let w = labels[it.feature].chars().count() as f32 * char_w;
+            (w > 0.0).then(|| (linear_label_u(it, w, width), w))
+        })
+        .collect();
+    map_layout::stack_labels(&placement.items, &boxes, 6.0)
+}
+
+/// Where each lane of a linear map starts; lanes are as tall as their label rows need.
+fn linear_lanes(placement: &Placement, label_rows: &[usize]) -> [Vec<f32>; 2] {
+    [(false, placement.fwd_lanes), (true, placement.rev_lanes)].map(|(reverse, n)| {
+        let mut rows = vec![1; n];
+        for (it, &row) in placement.items.iter().zip(label_rows).filter(|(it, _)| it.reverse == reverse) {
+            rows[it.lane] = rows[it.lane].max(row + 1);
+        }
+        let mut lane_v = vec![0.0];
+        for r in rows {
+            lane_v.push(lane_end(&lane_v) + GLYPH_H + r as f32 * LABEL_LINE + LANE_GAP);
+        }
+        lane_v
+    })
+}
+
 impl Geo {
     fn compute(mode: MapMode, features: &[Feature], cuts: &[(usize, &str)], len: usize, w: f32, h: f32, label_char_w: f32) -> Geo {
         let glyphs: Vec<Option<Glyph>> = features.iter().map(glyph_for).collect();
@@ -193,20 +234,20 @@ impl Geo {
             MapMode::Linear => {
                 let inner = (w - 2.0 * PAD).max(10.0);
                 let k = inner / len as f32;
-                let lane_h = GLYPH_H + LABEL_LINE + LANE_GAP;
                 let mut shown = labels.clone();
-                let mut placement = map_layout::place(features, &glyphs, len, k, None, &lw, 6.0);
-                let tall = |p: &Placement| PAD + (p.fwd_lanes + p.rev_lanes) as f32 * lane_h + 40.0 > h;
-                if tall(&placement) {
+                let placement = map_layout::place(features, &glyphs, len, k, None, 4.0);
+                let mut label_rows = linear_label_rows(&placement, &shown, label_char_w, w);
+                let mut lane_v = linear_lanes(&placement, &label_rows);
+                if PAD + lane_end(&lane_v[0]) + lane_end(&lane_v[1]) + 40.0 > h {
                     // Dense maps: keep only the labels that fit over their own feature
-                    // (the rest show in the status bar on click) and pack again.
+                    // (the rest show in the status bar on click) and stack again.
                     for it in &placement.items {
                         if lw(it.feature) > (it.span.1 - it.span.0).max(it.w) + 12.0 {
                             shown[it.feature].clear();
                         }
                     }
-                    let lw = |i: usize| shown[i].chars().count() as f32 * label_char_w;
-                    placement = map_layout::place(features, &glyphs, len, k, None, lw, 3.0);
+                    label_rows = linear_label_rows(&placement, &shown, label_char_w, w);
+                    lane_v = linear_lanes(&placement, &label_rows);
                 }
                 // Cut labels stack in rows over the glyphs, centred on their cuts.
                 let mut ends: Vec<f32> = Vec::new();
@@ -226,13 +267,14 @@ impl Geo {
                     cut_marks.push(CutMark { u, label: name.to_string(), row });
                 }
                 let cut_rows = ends.len();
-                let y_base = PAD * 0.5 + cut_rows as f32 * LABEL_LINE + placement.fwd_lanes as f32 * lane_h;
-                let height = y_base + placement.rev_lanes as f32 * lane_h + 40.0;
+                let y_base = PAD * 0.5 + cut_rows as f32 * LABEL_LINE + lane_end(&lane_v[0]);
+                let height = y_base + lane_end(&lane_v[1]) + 40.0;
                 Geo {
                     mode,
                     len,
                     k,
-                    lane_h,
+                    lane_v,
+                    label_rows,
                     glyph_h: GLYPH_H,
                     width: w,
                     placement,
@@ -263,7 +305,7 @@ impl Geo {
                 // lanes (outside) and reverse lanes (inside) get equal room per lane.
                 let place_at = |r: f32| {
                     let c = TAU * r;
-                    map_layout::place(features, &glyphs, len, c / len as f32, Some(c), |_| 0.0, 4.0)
+                    map_layout::place(features, &glyphs, len, c / len as f32, Some(c), 4.0)
                 };
                 let r0 = outer_max * 0.66;
                 let p0 = place_at(r0);
@@ -286,7 +328,8 @@ impl Geo {
                     mode,
                     len,
                     k,
-                    lane_h,
+                    lane_v: [placement.fwd_lanes, placement.rev_lanes].map(|n| (0..=n).map(|i| i as f32 * lane_h).collect()),
+                    label_rows: Vec::new(),
                     glyph_h: GLYPH_H * scale,
                     width: w,
                     placement,
@@ -313,7 +356,7 @@ impl Geo {
             0.0
         } else {
             let lift = if it.glyph.align() == Align::Centered { self.glyph_h / 2.0 } else { 0.0 };
-            it.lane as f32 * self.lane_h + lift
+            self.lane_v[it.reverse as usize][it.lane] + lift
         }
     }
 
@@ -484,6 +527,8 @@ struct PaintCtx {
     tones: Rc<Vec<Tone>>,
     /// Drawn as if selected.
     marked: Option<usize>,
+    /// Sequencing variants, ticked across the backbone.
+    marks: Rc<Vec<crate::sequencing::Mark>>,
 }
 
 impl PaintCtx {
@@ -509,7 +554,7 @@ fn paint_map(ctx: &PaintCtx, proj: &Proj, bounds: Bounds<Pixels>, window: &mut W
     let k = geo.k;
     let total_u = geo.len as f32 * k;
     let (v_top, v_bot) = match geo.mode {
-        MapMode::Linear => (geo.placement.fwd_lanes as f32 * geo.lane_h, -(geo.placement.rev_lanes as f32 * geo.lane_h)),
+        MapMode::Linear => (lane_end(&geo.lane_v[0]), -lane_end(&geo.lane_v[1])),
         MapMode::Circular => (geo.r_out - geo.r, geo.r_in - geo.r),
     };
 
@@ -546,13 +591,26 @@ fn paint_map(ctx: &PaintCtx, proj: &Proj, bounds: Bounds<Pixels>, window: &mut W
     let bb = project(proj, &backbone, false);
     paint_poly(window, &bb, closed, Some(2.0), false, theme::text());
 
+    // Sequencing variants: a tick across the backbone, at least a couple of pixels wide.
+    for mk in ctx.marks.iter() {
+        let c = crate::sequencing::colour(mk.kind);
+        let (a, b) = (mk.start as f32 * k, mk.end.max(mk.start) as f32 * k);
+        let mid = (a + b) / 2.0;
+        let half = ((b - a) / 2.0).max(1.0);
+        let pts = project(proj, &band(mid - half, mid + half, -7.0, 7.0), true);
+        paint_poly(window, &pts, true, None, false, c);
+    }
+
     // Ruler.
     paint_ruler(geo, proj, window, cx);
 
     // Glyphs.
     let outline = theme::text();
     let highlight = theme::cursor();
-    for it in &geo.placement.items {
+    // Widest first, so small glyphs show where they lap over a neighbour.
+    let mut order: Vec<(usize, &Placed)> = geo.placement.items.iter().enumerate().collect();
+    order.sort_by(|a, b| b.1.w.total_cmp(&a.1.w));
+    for (ix, it) in order {
         let tone = ctx.tone(it.feature);
         let full = theme::feature(it.glyph.color_kind());
         let color = match tone {
@@ -588,7 +646,7 @@ fn paint_map(ctx: &PaintCtx, proj: &Proj, bounds: Bounds<Pixels>, window: &mut W
             }
         }
         if geo.mode == MapMode::Linear {
-            paint_linear_label(geo, it, &geo.labels[it.feature], proj, ctx.label_colour(it), window, cx);
+            paint_linear_label(geo, it, geo.label_rows[ix], &geo.labels[it.feature], proj, ctx.label_colour(it), window, cx);
         }
     }
 
@@ -633,18 +691,24 @@ fn paint_map(ctx: &PaintCtx, proj: &Proj, bounds: Bounds<Pixels>, window: &mut W
     let _ = bounds;
 }
 
-fn paint_linear_label(geo: &Geo, it: &Placed, label: &str, proj: &Proj, color: Hsla, window: &mut Window, cx: &mut App) {
+#[allow(clippy::too_many_arguments)]
+fn paint_linear_label(geo: &Geo, it: &Placed, row: usize, label: &str, proj: &Proj, color: Hsla, window: &mut Window, cx: &mut App) {
     if label.is_empty() {
         return;
     }
     let (lo, hi) = geo.v_range(it);
     let w = label.chars().count() as f32 * geo.label_char_w;
-    let (v_text_top, _) = if it.reverse { (lo - 1.0, ()) } else { (hi + 1.0 + LABEL_LINE, ()) };
-    let p = proj.at(it.center(), v_text_top);
-    // Keep labels near the ends inside the pane.
+    let edge = if it.reverse { -lo } else { hi };
+    // Stacked labels clear the tallest glyph of their lane and the rows below them.
+    let near = if row == 0 { edge } else { geo.lane_v[it.reverse as usize][it.lane] + geo.glyph_h + row as f32 * LABEL_LINE };
+    let (sign, v_text_top) = if it.reverse { (-1.0, -near - 1.0) } else { (1.0, near + 1.0 + LABEL_LINE) };
+    if row > 0 {
+        let leader = project(proj, &[(it.center(), sign * (edge + 1.0)), (it.center(), sign * near)], false);
+        paint_poly(window, &leader, false, Some(1.0), false, theme::ruler().opacity(0.6));
+    }
     let Proj::Linear { x0, .. } = *proj else { return };
-    let (left, right) = (x0 - PAD + 2.0, x0 - PAD + geo.width - 2.0);
-    let x = (f32::from(p.x) - w / 2.0).min(right - w).max(left);
+    let p = proj.at(it.center(), v_text_top);
+    let x = x0 + linear_label_u(it, w, geo.width);
     editor::paint_text(label.to_string(), x, f32::from(p.y), LABEL_SIZE, LABEL_LINE, color, window, cx);
 }
 
@@ -694,7 +758,7 @@ fn paint_ruler(geo: &Geo, proj: &Proj, window: &mut Window, cx: &mut App) {
     match *proj {
         Proj::Linear { x0, y } => {
             let total = geo.len as f32 * geo.k;
-            let ry = y + geo.placement.rev_lanes as f32 * geo.lane_h + 6.0;
+            let ry = y + lane_end(&geo.lane_v[1]) + 6.0;
             paint_poly(window, &[point(px(x0), px(ry)), point(px(x0 + total), px(ry))], false, Some(1.0), false, color);
             let step = map_layout::tick_step(geo.len, ((total / 90.0) as usize).max(2));
             let mut pos = 0;
@@ -911,7 +975,7 @@ impl Render for DnaMap {
             self.scroll.set_offset(point(px(0.0), px(-top)));
         }
         let locks = Rc::new(ed.doc.locks().to_vec());
-        let paint = PaintCtx { geo: geo.clone(), name, selection, cursor: Some(cursor), focused, locks: locks.clone(), tones: Rc::default(), marked: None };
+        let paint = PaintCtx { geo: geo.clone(), name, selection, cursor: Some(cursor), focused, locks: locks.clone(), tones: Rc::default(), marked: None, marks: self.editor.read(cx).variant_marks() };
         let mouse = MouseCtx { geo: geo.clone(), features, editor: self.editor.clone(), editor_focus, circular: len > 0 && ed_circular, drag: self.drag.clone(), locks };
 
         let map = canvas(
@@ -991,7 +1055,7 @@ pub fn preview(p: Preview) -> impl IntoElement {
                 MapMode::Circular => Proj::Circular { cx: ox + bw / 2.0, cy: oy + bh / 2.0, r: geo.r },
             };
             let selection = band.map_or(Selection { start: 0, end: 0 }, |(start, end)| Selection { start, end });
-            let ctx = PaintCtx { geo: geo.clone(), name: name.clone(), selection, cursor: None, focused: false, locks: Rc::default(), tones: tones.clone(), marked };
+            let ctx = PaintCtx { geo: geo.clone(), name: name.clone(), selection, cursor: None, focused: false, locks: Rc::default(), tones: tones.clone(), marked, marks: Rc::default() };
             paint_map(&ctx, &proj, bounds, window, cx);
             let Some(on_click) = on_click.clone() else { return };
             let clickable = clickable.clone();

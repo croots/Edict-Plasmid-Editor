@@ -6,6 +6,8 @@
 //! Lane 0 sits on the backbone and is shared, because centered glyphs such as a
 //! CDS straddle it and reach into both sides.
 
+use std::collections::HashMap;
+
 use crate::model::Feature;
 use crate::sbol::{Align, Glyph, Sizing};
 
@@ -29,6 +31,11 @@ pub struct Placed {
 impl Placed {
     pub fn center(&self) -> f32 {
         self.u0 + self.w / 2.0
+    }
+
+    /// Drawn wider than its bases, because they are too few to see.
+    fn enlarged(&self) -> bool {
+        self.w > self.span.1 - self.span.0 + 0.01
     }
 }
 
@@ -82,44 +89,59 @@ fn glyph_box(glyph: Glyph, a: f32, b: f32, reverse: bool) -> (f32, f32) {
 }
 
 struct Lanes {
+    len: usize,
     circumference: Option<f32>,
-    /// `[side][lane]` occupied intervals; side 0 forward, 1 reverse.
-    sides: [Vec<Vec<(f32, f32)>>; 2],
+    gap: f32,
+    /// `[side][lane]` items (by index) occupying it; side 0 forward, 1 reverse.
+    sides: [Vec<Vec<usize>>; 2],
 }
 
 impl Lanes {
-    fn overlaps(&self, a: (f32, f32), b: (f32, f32)) -> bool {
-        let hit = |s: f32| a.0 < b.1 + s && b.0 + s < a.1;
-        match self.circumference {
-            Some(c) => hit(-c) || hit(0.0) || hit(c),
-            None => hit(0.0),
+    /// Whether two glyphs can't share a lane. Features with bases in common need `gap`
+    /// between their glyphs. Features that merely sit next to each other may touch, and
+    /// the overhang of a glyph enlarged to its minimum width may lap over a wider
+    /// neighbour drawn to scale. Two enlarged glyphs must not cover each other.
+    fn conflict(&self, a: &Placed, b: &Placed) -> bool {
+        let c = self.circumference;
+        let share_bases = {
+            let hit = |sa: usize, sb: usize| a.start + sa < b.end + sb && b.start + sb < a.end + sa;
+            hit(0, 0) || c.is_some() && (hit(self.len, 0) || hit(0, self.len))
+        };
+        let cover = |gap: f32| {
+            let hit = |s: f32| a.u0 < b.u0 + b.w + gap + s && b.u0 + s < a.u0 + a.w + gap;
+            hit(0.0) || c.is_some_and(|c| hit(-c) || hit(c))
+        };
+        if share_bases {
+            return cover(self.gap);
         }
+        let (small, wide) = if a.w <= b.w { (a, b) } else { (b, a) };
+        // Rounding can make touching boxes cover each other by a hair.
+        cover(-0.01) && !(small.enlarged() && !wide.enlarged())
     }
 
-    fn free(&self, side: usize, lane: usize, iv: (f32, f32)) -> bool {
-        self.sides[side].get(lane).is_none_or(|l| l.iter().all(|&o| !self.overlaps(o, iv)))
+    fn free(&self, side: usize, lane: usize, it: &Placed, items: &[Placed]) -> bool {
+        self.sides[side].get(lane).is_none_or(|l| l.iter().all(|&o| !self.conflict(&items[o], it)))
     }
 
-    fn take(&mut self, side: usize, lane: usize, iv: (f32, f32)) {
+    fn take(&mut self, side: usize, lane: usize, ix: usize) {
         let lanes = &mut self.sides[side];
         if lanes.len() <= lane {
             lanes.resize(lane + 1, Vec::new());
         }
-        lanes[lane].push(iv);
+        lanes[lane].push(ix);
     }
 }
 
 /// Place every feature. `px_per_bp` scales bases to pixels along the backbone;
-/// `circumference` is `Some` on a circular map so lanes wrap around. `label_w`
-/// is the label width a feature reserves beside its glyph (0 for none) and `gap`
-/// the minimum spacing between neighbours.
+/// `circumference` is `Some` on a circular map so lanes wrap around. `gap` is
+/// the minimum spacing between glyphs of features that share bases. Labels don't
+/// affect lanes; see [`stack_labels`].
 pub fn place(
     features: &[Feature],
     glyphs: &[Option<Glyph>],
     len: usize,
     px_per_bp: f32,
     circumference: Option<f32>,
-    label_w: impl Fn(usize) -> f32,
     gap: f32,
 ) -> Placement {
     let mut items: Vec<Placed> = features
@@ -140,30 +162,18 @@ pub fn place(
     let mut order: Vec<usize> = (0..items.len()).collect();
     order.sort_by(|&a, &b| items[b].w.total_cmp(&items[a].w).then(items[a].u0.total_cmp(&items[b].u0)));
 
-    let mut lanes = Lanes { circumference, sides: [Vec::new(), Vec::new()] };
+    let mut lanes = Lanes { len, circumference, gap, sides: [Vec::new(), Vec::new()] };
     for ix in order {
         let it = &items[ix];
         let side = it.reverse as usize;
-        let c = it.center();
-        let lw = label_w(it.feature);
-        let glyph_iv = (it.u0 - gap / 2.0, it.u0 + it.w + gap / 2.0);
-        let full_iv = (glyph_iv.0.min(c - lw / 2.0 - gap / 2.0), glyph_iv.1.max(c + lw / 2.0 + gap / 2.0));
         let centered = it.glyph.align() == Align::Centered;
         let mut lane = 0;
-        loop {
-            let ok = if lane == 0 && centered {
-                lanes.free(side, 0, full_iv) && lanes.free(1 - side, 0, glyph_iv)
-            } else {
-                lanes.free(side, lane, full_iv)
-            };
-            if ok {
-                break;
-            }
+        while !(lanes.free(side, lane, it, &items) && (lane > 0 || !centered || lanes.free(1 - side, 0, it, &items))) {
             lane += 1;
         }
-        lanes.take(side, lane, full_iv);
+        lanes.take(side, lane, ix);
         if lane == 0 && centered {
-            lanes.take(1 - side, 0, glyph_iv);
+            lanes.take(1 - side, 0, ix);
         }
         items[ix].lane = lane;
     }
@@ -171,6 +181,46 @@ pub fn place(
     let fwd_lanes = lanes.sides[0].len().max(1);
     let rev_lanes = lanes.sides[1].len().max(1);
     Placement { items, fwd_lanes, rev_lanes }
+}
+
+/// The label row of each item within its own lane, 0 nearest the glyph, so that labels
+/// wider than their features don't cover each other. `labels` holds each label's left
+/// edge and width, `None` for items without one. A row-0 label sits right over its own
+/// glyph, so it also keeps clear of taller glyphs beside it.
+pub fn stack_labels(items: &[Placed], labels: &[Option<(f32, f32)>], gap: f32) -> Vec<usize> {
+    // Widest first: labels that fit over their own feature stay next to it.
+    let mut order: Vec<usize> = (0..items.len()).filter(|&i| labels[i].is_some()).collect();
+    order.sort_by(|&a, &b| items[b].w.total_cmp(&items[a].w).then(items[a].u0.total_cmp(&items[b].u0)));
+    let mut rows = vec![0; items.len()];
+    let mut lanes: HashMap<(bool, usize), Vec<Vec<(f32, f32)>>> = HashMap::new();
+    for ix in order {
+        let it = &items[ix];
+        let Some((x, w)) = labels[ix] else { continue };
+        let taken = lanes.entry((it.reverse, it.lane)).or_default();
+        let hits = |&(ox, ow): &(f32, f32)| x < ox + ow + gap && ox < x + w + gap;
+        let mut row = 0;
+        while taken.get(row).is_some_and(|r| r.iter().any(hits)) || row == 0 && under_taller_glyph(items, ix, (x, w)) {
+            row += 1;
+        }
+        if taken.len() <= row {
+            taken.resize(row + 1, Vec::new());
+        }
+        taken[row].push((x, w));
+        rows[ix] = row;
+    }
+    rows
+}
+
+/// Whether a label right over the (centered) glyph `ix` would run into a baseline glyph
+/// in the same lane, which reaches further from the backbone.
+fn under_taller_glyph(items: &[Placed], ix: usize, (x, w): (f32, f32)) -> bool {
+    let it = &items[ix];
+    // Outside lane 0 every glyph reaches the same height.
+    it.lane == 0
+        && it.glyph.align() == Align::Centered
+        && items.iter().any(|o| {
+            o.lane == 0 && o.reverse == it.reverse && o.glyph.align() == Align::Baseline && x < o.u0 + o.w && o.u0 < x + w
+        })
 }
 
 /// A "nice" tick spacing (1, 2 or 5 × 10ⁿ bases) giving roughly `target` ticks.
@@ -204,7 +254,7 @@ mod tests {
     #[test]
     fn overlapping_cds_stack_on_their_own_strand() {
         let fs = vec![feat("CDS", vec![(0, 500)], 1), feat("CDS", vec![(100, 300)], 1), feat("CDS", vec![(600, 900)], 1)];
-        let p = place(&fs, &glyphs(&fs), 1000, 1.0, None, |_| 0.0, 2.0);
+        let p = place(&fs, &glyphs(&fs), 1000, 1.0, None, 2.0);
         let lane = |i: usize| p.items.iter().find(|it| it.feature == i).unwrap().lane;
         assert_eq!((lane(0), lane(1), lane(2)), (0, 1, 0));
         assert_eq!(p.fwd_lanes, 2);
@@ -214,31 +264,64 @@ mod tests {
     fn centered_glyphs_share_the_backbone_across_strands() {
         // Forward and reverse CDS over the same bases cannot both straddle the backbone.
         let fs = vec![feat("CDS", vec![(0, 500)], 1), feat("CDS", vec![(100, 400)], -1)];
-        let p = place(&fs, &glyphs(&fs), 1000, 1.0, None, |_| 0.0, 2.0);
+        let p = place(&fs, &glyphs(&fs), 1000, 1.0, None, 2.0);
         assert_eq!(p.items[0].lane, 0);
         assert_eq!(p.items[1].lane, 1);
         assert!(p.items[1].reverse);
         // A promoter sits above the backbone, so a reverse CDS beneath it is fine.
         let fs = vec![feat("promoter", vec![(0, 50)], 1), feat("terminator", vec![(0, 50)], -1)];
-        let p = place(&fs, &glyphs(&fs), 1000, 1.0, None, |_| 0.0, 2.0);
+        let p = place(&fs, &glyphs(&fs), 1000, 1.0, None, 2.0);
         assert_eq!((p.items[0].lane, p.items[1].lane), (0, 0));
     }
 
     #[test]
     fn circular_lanes_wrap_around_the_origin() {
         let fs = vec![feat("CDS", vec![(0, 100), (900, 1000)], 1), feat("CDS", vec![(20, 60)], 1)];
-        let p = place(&fs, &glyphs(&fs), 1000, 1.0, Some(1000.0), |_| 0.0, 2.0);
+        let p = place(&fs, &glyphs(&fs), 1000, 1.0, Some(1000.0), 2.0);
         assert_eq!((p.items[0].start, p.items[0].end), (900, 1100));
         assert_eq!(p.items[1].lane, 1, "the wrapped CDS covers bases 20-60");
     }
 
+    fn lanes(fs: &[Feature], k: f32, circumference: Option<f32>) -> Vec<usize> {
+        place(fs, &glyphs(fs), 1000, k, circumference, 4.0).items.iter().map(|it| it.lane).collect()
+    }
+
     #[test]
-    fn labels_reserve_room() {
-        let fs = vec![feat("CDS", vec![(0, 10)], 1), feat("CDS", vec![(20, 30)], 1)];
-        let p = place(&fs, &glyphs(&fs), 1000, 1.0, None, |_| 0.0, 2.0);
-        assert_eq!((p.items[0].lane, p.items[1].lane), (0, 0));
-        let p = place(&fs, &glyphs(&fs), 1000, 1.0, None, |_| 40.0, 2.0);
-        assert_ne!(p.items[0].lane, p.items[1].lane);
+    fn adjacent_features_share_a_lane() {
+        let fs = vec![feat("CDS", vec![(100, 333)], 1), feat("misc_feature", vec![(333, 400)], 1), feat("CDS", vec![(400, 700)], -1)];
+        for k in [0.37, 1.0, 2.9] {
+            assert_eq!(lanes(&fs, k, None), [0, 0, 0]);
+            assert_eq!(lanes(&fs, k, Some(1000.0 * k)), [0, 0, 0]);
+        }
+        // Sharing a single base is an overlap.
+        let fs = vec![feat("CDS", vec![(100, 333)], 1), feat("CDS", vec![(332, 400)], 1)];
+        assert_eq!(lanes(&fs, 1.0, None), [0, 1]);
+        // Meeting at the origin of a circle.
+        let fs = vec![feat("CDS", vec![(0, 300)], 1), feat("CDS", vec![(700, 1000)], 1)];
+        assert_eq!(lanes(&fs, 0.37, Some(370.0)), [0, 0]);
+    }
+
+    #[test]
+    fn enlarged_glyphs_lap_over_wide_neighbours_but_not_each_other() {
+        // The RBS covers 4 px but is drawn 12 px wide, between two long features.
+        let fs = vec![feat("promoter", vec![(0, 100)], 1), feat("RBS", vec![(100, 104)], 1), feat("CDS", vec![(104, 500)], 1)];
+        assert_eq!(lanes(&fs, 1.0, None), [0, 0, 0]);
+        let fs = vec![feat("RBS", vec![(100, 104)], 1), feat("RBS", vec![(104, 108)], 1)];
+        assert_eq!(lanes(&fs, 1.0, None), [0, 1]);
+    }
+
+    #[test]
+    fn wide_labels_stack_without_moving_features() {
+        let fs = vec![feat("CDS", vec![(0, 30)], 1), feat("CDS", vec![(30, 60)], 1), feat("CDS", vec![(500, 530)], 1)];
+        let p = place(&fs, &glyphs(&fs), 1000, 1.0, None, 4.0);
+        assert!(p.items.iter().all(|it| it.lane == 0));
+        let labels: Vec<_> = p.items.iter().map(|it| Some((it.center() - 40.0, 80.0))).collect();
+        assert_eq!(stack_labels(&p.items, &labels, 6.0), [0, 1, 0]);
+        assert_eq!(stack_labels(&p.items, &[labels[0], None, None], 6.0), [0, 0, 0]);
+        // A CDS label wider than the CDS clears the promoter standing next to it.
+        let fs = vec![feat("promoter", vec![(0, 30)], 1), feat("CDS", vec![(30, 60)], 1)];
+        let p = place(&fs, &glyphs(&fs), 1000, 1.0, None, 4.0);
+        assert_eq!(stack_labels(&p.items, &[None, Some((5.0, 80.0))], 6.0), [0, 1]);
     }
 
     #[test]

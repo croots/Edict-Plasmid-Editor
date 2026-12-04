@@ -1,4 +1,5 @@
-//! The History pane: the document's change log, one entry per save, newest first.
+//! The document's change log, one entry per save, newest first: the history list of
+//! the Sequence Info pane.
 //!
 //! The log (see `edna`) records every change a save keeps: bases (with the bases
 //! inserted or removed), features, attached structures and the record's name, undo
@@ -326,8 +327,12 @@ pub fn summary(op: &Op) -> String {
         }
         Op::AttachStructure { name, .. } => format!("Attached structure “{name}”"),
         Op::RemoveStructure { name, .. } => format!("Removed structure “{name}”"),
+        Op::AddRun { name, .. } => format!("Added sequencing run “{name}”"),
+        Op::RemoveRun { name, .. } => format!("Removed sequencing run “{name}”"),
         Op::LinkStructure { name, after, .. } => format!("Linked “{name}” by {}", linking(*after)),
         Op::Rename { before, after } => format!("Renamed “{before}” to “{after}”"),
+        Op::SetTopology { circular } => format!("Made {}", if *circular { "circular" } else { "linear" }),
+        Op::SetLocked { locked } => if *locked { "Locked" } else { "Unlocked" }.into(),
         Op::Revert { to } => format!("Reverted to revision {}", thousands(*to as usize)),
         Op::Features { .. } => "Recorded features".into(),
     }
@@ -371,16 +376,18 @@ fn detail(op: &Op) -> String {
             }
         }
         Op::LinkStructure { before, .. } => format!("was linked by {}", linking(*before)),
-        Op::Revert { .. } => "the bases and features as they were; the changes below did it".into(),
-        Op::RemoveStructure { .. } | Op::Rename { .. } | Op::Features { .. } => String::new(),
+        Op::AddRun { platform, reads, .. } => format!("{platform} · {} read{}", thousands(*reads), if *reads == 1 { "" } else { "s" }),
+        Op::Revert { .. } => "the bases, topology and features as they were; the changes below did it".into(),
+        Op::SetTopology { circular } => format!("was {}", if *circular { "linear" } else { "circular" }),
+        Op::RemoveStructure { .. } | Op::RemoveRun { .. } | Op::Rename { .. } | Op::SetLocked { .. } | Op::Features { .. } => String::new(),
     }
 }
 
 fn mark(op: &Op) -> (&'static str, Hsla) {
     match op {
         Op::Revert { .. } => ("↺", theme::accent()),
-        Op::Insert { .. } | Op::AddFeature { .. } | Op::AttachStructure { .. } => ("+", theme::accent()),
-        Op::Delete { .. } | Op::RemoveFeature { .. } | Op::RemoveStructure { .. } => ("−", theme::error()),
+        Op::Insert { .. } | Op::AddFeature { .. } | Op::AttachStructure { .. } | Op::AddRun { .. } => ("+", theme::accent()),
+        Op::Delete { .. } | Op::RemoveFeature { .. } | Op::RemoveStructure { .. } | Op::RemoveRun { .. } => ("−", theme::error()),
         _ => ("~", theme::muted_text()),
     }
 }
@@ -999,5 +1006,13 @@ mod tests {
         assert_eq!(preview("ACGT"), "ACGT");
         let long = "A".repeat(PREVIEW_BASES + 5);
         assert_eq!(preview(&long).chars().count(), PREVIEW_BASES + 1);
+    }
+
+    #[test]
+    fn topology_and_lock_changes_are_named() {
+        assert_eq!(summary(&Op::SetTopology { circular: true }), "Made circular");
+        assert_eq!(summary(&Op::SetTopology { circular: false }), "Made linear");
+        assert_eq!(summary(&Op::SetLocked { locked: true }), "Locked");
+        assert_eq!(summary(&Op::SetLocked { locked: false }), "Unlocked");
     }
 }

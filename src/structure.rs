@@ -774,7 +774,7 @@ fn align_chain(
 /// frames: what a new feature for it would cover.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Proposal {
-    /// Sorted, half-open; two segments when it runs through the origin.
+    /// Half-open; two segments, `[(a, len), (0, b)]`, when it runs through the origin.
     pub segments: Vec<(usize, usize)>,
     pub strand: i8,
     pub identity: f32,
@@ -827,7 +827,7 @@ pub fn propose_feature(mol: &Molecule, ci: usize, seq: &[u8], circular: bool) ->
     if b - a > len {
         return None;
     }
-    let segments = if b <= len { vec![(a, b)] } else { vec![(0, b - len), (a, len)] };
+    let segments = if b <= len { vec![(a, b)] } else { vec![(a, len), (0, b - len)] };
     Some(Proposal { segments, strand, identity, aligned: pairs.len() })
 }
 

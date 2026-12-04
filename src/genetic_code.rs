@@ -286,6 +286,19 @@ mod tests {
     }
 
     #[test]
+    fn a_cds_through_the_origin_starts_at_its_start() {
+        // NCBI marks it frameshifted: it reads through to the origin, then out of frame.
+        let doc = crate::model::Document::open(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/samples/NZ_CP116326.1.gbk"))).unwrap();
+        let f = doc.features.iter().find(|f| f.segments.len() == 2 && f.kind == "CDS").unwrap();
+        assert_eq!((f.segments.as_slice(), f.strand), (&[(11001, 11521), (0, 3018)][..], -1));
+        let (p, codons) = translate(&doc.seq, f);
+        assert!(p.starts_with(b"MDNNPNINECIPYNC"));
+        assert_eq!(codons[0], [3017, 3016, 3015]);
+        assert_eq!(codons[1005], [2, 1, 0]);
+        assert!(!p[..1006].contains(&b'*'));
+    }
+
+    #[test]
     fn edits_inside_a_cds_refresh_its_translation() {
         let mut doc = crate::model::Document::open(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/samples/pEGFP-N1.gb"))).unwrap();
         let ix = doc.features.iter().position(|f| f.segments == vec![(678, 1398)]).unwrap();

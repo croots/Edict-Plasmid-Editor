@@ -18,6 +18,7 @@ use gpui::{
 
 use crate::enzymes::{self, Site};
 use crate::feature_dialog::{DialogEvent, FeatureDialog};
+use crate::find;
 use crate::layout::{self, Layout};
 use crate::map_layout;
 use crate::model::{self, Document, Feature, Format};
@@ -26,6 +27,7 @@ use crate::genetic_code;
 use crate::locks::Lock;
 use crate::tasks;
 use crate::structure::{self, Molecule};
+use crate::text_input::{InputEvent, TextInput};
 use crate::theme;
 use crate::workspace::Dismiss;
 
@@ -39,6 +41,9 @@ const MAX_FONT: f32 = 24.0;
 /// The scrollbar sits in the right padding, over no sequence.
 const SCROLLBAR_W: f32 = 10.0;
 const MIN_THUMB_H: f32 = 24.0;
+
+/// Why an edit to a locked document was refused.
+pub const LOCKED: &str = "The sequence is locked · unlock it in Sequence Info to edit it";
 
 pub struct SeqEditor {
     pub doc: Document,
@@ -81,6 +86,24 @@ pub struct SeqEditor {
     enzyme_sites: RefCell<Option<(u64, u64, Rc<Vec<Site>>)>>,
     /// Where each row's cut labels go, for one (version, `enzymes_gen`, bases per row).
     cut_rows: Option<(u64, u64, usize, Rc<CutRows>)>,
+    /// Variants of the visible sequencing runs, for one (version, `runs_gen`).
+    variant_marks: RefCell<Option<(u64, u64, Rc<Vec<crate::sequencing::Mark>>)>>,
+    /// The find bar, once it has been opened.
+    find: Option<FindBar>,
+}
+
+/// The find bar. Closed, it keeps its query for the next time.
+struct FindBar {
+    open: bool,
+    input: Entity<TextInput>,
+    scope: find::Scope,
+    /// Where the search starts from as the query is typed.
+    from: usize,
+    /// What was found, for one (document version, query, scope).
+    found: Option<(u64, String, find::Scope, Rc<find::Results>)>,
+    /// The match last gone to. It only counts while it's still what is selected.
+    current: Option<usize>,
+    _subscription: Subscription,
 }
 
 /// The cut labels over each row: (site, cut within it, label lane), and how many
@@ -107,10 +130,17 @@ pub(crate) fn cut_colour() -> Hsla {
     theme::terminal_palette()[1]
 }
 
+/// The colour find highlights matches in: the scheme's yellow (base16 `base0A`).
+fn find_colour() -> Hsla {
+    theme::terminal_palette()[3]
+}
+
 /// Things the editor asks of the panes around it.
 pub enum EditorEvent {
     /// Show structure `id` in a 3D pane.
     OpenStructure(String),
+    /// Show the Sequencing pane (a run was just added).
+    OpenSequencing,
 }
 
 impl gpui::EventEmitter<EditorEvent> for SeqEditor {}
@@ -218,6 +248,8 @@ struct RowCtx {
     locks: Rc<Vec<Lock>>,
     sites: Rc<Vec<Site>>,
     cut_rows: Rc<CutRows>,
+    marks: Rc<Vec<crate::sequencing::Mark>>,
+    found: Option<Rc<find::Results>>,
 }
 
 impl SeqEditor {
@@ -247,6 +279,8 @@ impl SeqEditor {
             enzymes_gen: 0,
             enzyme_sites: RefCell::new(None),
             cut_rows: None,
+            variant_marks: RefCell::new(None),
+            find: None,
         }
     }
 
@@ -275,6 +309,19 @@ impl SeqEditor {
             self.enzymes_gen += 1;
             cx.notify();
         }
+    }
+
+    /// Variants to mark from the document's visible, up-to-date sequencing runs.
+    pub fn variant_marks(&self) -> Rc<Vec<crate::sequencing::Mark>> {
+        let mut cache = self.variant_marks.borrow_mut();
+        if let Some((v, g, marks)) = cache.as_ref() {
+            if *v == self.doc.version && *g == self.doc.runs_gen {
+                return marks.clone();
+            }
+        }
+        let marks = Rc::new(crate::sequencing::marks(&self.doc));
+        *cache = Some((self.doc.version, self.doc.runs_gen, marks.clone()));
+        marks
     }
 
     /// Every site of the shown enzymes, ordered by position.
@@ -387,10 +434,10 @@ impl SeqEditor {
         cx.notify();
     }
 
-    /// Put the bases and features back as they were at revision `rev` (the History
-    /// pane), as one undo step.
+    /// Put the bases, topology and features back as they were at revision `rev` (the
+    /// Sequence Info pane), as one undo step.
     pub fn revert_to(&mut self, rev: u64, what: &str, cx: &mut Context<Self>) {
-        if self.locked(self.doc.revert_blocked(rev), cx) {
+        if self.read_only() || self.locked(self.doc.revert_blocked(rev), cx) {
             cx.notify();
             return;
         }
@@ -399,8 +446,42 @@ impl SeqEditor {
         } else {
             format!("Already the same as {what}")
         };
+        self.wraps = false;
         let at = self.head.min(self.doc.len());
         self.select(at, at, false, Some(message.into()), cx);
+    }
+
+    /// Make the sequence circular, or linear (the Sequence Info pane).
+    pub fn set_circular(&mut self, circular: bool, cx: &mut Context<Self>) {
+        if !self.read_only() && !self.locked(self.doc.topology_blocked(circular), cx) {
+            let before = self.doc.features.clone();
+            if self.doc.set_circular(circular) {
+                self.wraps = false;
+                let turned = before.iter().zip(self.doc.features.iter()).filter(|(a, b)| a.segments != b.segments).count();
+                let features = match turned {
+                    0 => String::new(),
+                    1 => " · 1 feature now runs through the origin".into(),
+                    n => format!(" · {n} features now run through the origin"),
+                };
+                self.message = Some(format!("Made {}{features}", if circular { "circular" } else { "linear" }).into());
+            }
+        }
+        cx.notify();
+    }
+
+    /// Lock the document against editing, or unlock it (the Sequence Info pane).
+    pub fn set_locked(&mut self, locked: bool, cx: &mut Context<Self>) {
+        self.doc.set_locked(locked);
+        self.message = Some(if locked { "Locked: nothing can be edited until it is unlocked" } else { "Unlocked" }.into());
+        cx.notify();
+    }
+
+    /// If the document is locked against editing, say so and return true.
+    pub fn read_only(&mut self) -> bool {
+        if self.doc.locked {
+            self.message = Some(LOCKED.into());
+        }
+        self.doc.locked
     }
 
     fn layout(&mut self, bases_per_row: usize) -> Rc<Layout> {
@@ -505,7 +586,7 @@ impl SeqEditor {
 
     /// The selection can be deleted or replaced; if not, say why.
     fn selection_editable(&mut self, cx: &App) -> bool {
-        !self.locked(self.selection_blocked(), cx)
+        !self.read_only() && !self.locked(self.selection_blocked(), cx)
     }
 
     /// Clicked locked bases: bring the task that holds them forward, or offer a choice
@@ -609,6 +690,9 @@ impl SeqEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.read_only() {
+            return cx.notify();
+        }
         let doc = &self.doc;
         let dialog = cx.new(|cx| FeatureDialog::prefilled(segments, strand, kind, name, qualifiers, doc, window, cx));
         self.show_dialog(dialog, window, cx);
@@ -666,11 +750,13 @@ impl SeqEditor {
 
     /// Open the Create Feature dialog over the selection.
     fn create_feature(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only() {
+            return cx.notify();
+        }
         let sel = self.selection();
         let len = self.doc.len();
-        let mut segments: Vec<(usize, usize)> =
+        let segments: Vec<(usize, usize)> =
             sel.parts(len).into_iter().filter(|r| !r.is_empty()).map(|r| (r.start, r.end)).collect();
-        segments.sort_unstable();
         let doc = &self.doc;
         let dialog = cx.new(|cx| FeatureDialog::create(&segments, doc, window, cx));
         self.show_dialog(dialog, window, cx);
@@ -678,6 +764,9 @@ impl SeqEditor {
 
     /// Open the Edit Feature dialog for feature `ix`.
     fn edit_feature(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only() {
+            return cx.notify();
+        }
         let Some(feature) = self.doc.features.get(ix).cloned() else { return };
         let doc = &self.doc;
         let dialog = cx.new(|cx| FeatureDialog::edit(ix, &feature, doc, window, cx));
@@ -697,6 +786,9 @@ impl SeqEditor {
         window.focus(&self.focus);
         cx.notify();
         let DialogEvent::Confirm { feature, editing, structures } = ev else { return };
+        if self.read_only() {
+            return;
+        }
         if self.doc.version != version {
             self.message = Some("The sequence changed while the dialog was open; nothing was saved".into());
             return;
@@ -724,6 +816,9 @@ impl SeqEditor {
     }
 
     fn delete_feature(&mut self, ix: usize) {
+        if self.read_only() {
+            return;
+        }
         let Some(f) = self.doc.features.get(ix) else { return };
         self.message = Some(format!("Deleted {} · {}", f.label, f.kind).into());
         self.doc.remove_feature(ix);
@@ -735,7 +830,7 @@ impl SeqEditor {
     /// Make the cursor position the origin (base 1) of a circular sequence.
     fn reindex(&mut self) {
         let at = self.head;
-        if !self.doc.circular || at == 0 || at >= self.doc.len() {
+        if self.read_only() || !self.doc.circular || at == 0 || at >= self.doc.len() {
             return;
         }
         self.doc.set_origin(at);
@@ -853,14 +948,15 @@ impl SeqEditor {
                 .into_any_element()
         };
 
+        let locked = self.doc.locked;
         let mut items: Vec<AnyElement> = Vec::new();
         if menu.feature.is_some() {
-            items.push(command("menu-edit-feature", "Edit Feature…", "", true, |this, m, window, cx| {
+            items.push(command("menu-edit-feature", "Edit Feature…", "", !locked, |this, m, window, cx| {
                 if let Some(ix) = m.feature {
                     this.edit_feature(ix, window, cx);
                 }
             }));
-            items.push(command("menu-delete-feature", "Delete Feature", "", true, |this, m, _, _| {
+            items.push(command("menu-delete-feature", "Delete Feature", "", !locked, |this, m, _, _| {
                 if let Some(ix) = m.feature {
                     this.delete_feature(ix);
                 }
@@ -892,24 +988,24 @@ impl SeqEditor {
                 command("menu-copy-rc", "Copy Reverse Complement", "Ctrl+Shift+C", true, |this, _, _, cx| {
                     this.copy(true, cx);
                 }),
-                command("menu-paste", "Paste", "Ctrl+V", true, |this, _, _, cx| this.paste(cx)),
-                command("menu-delete", "Delete", "Del", true, |this, _, _, cx| {
+                command("menu-paste", "Paste", "Ctrl+V", !locked, |this, _, _, cx| this.paste(cx)),
+                command("menu-delete", "Delete", "Del", !locked, |this, _, _, cx| {
                     if this.selection_editable(cx) {
                         let at = this.delete_selection();
                         this.set_cursor(at, false);
                     }
                 }),
                 separator().into_any_element(),
-                command("menu-create-feature", "Create Feature…", "", true, |this, _, window, cx| {
+                command("menu-create-feature", "Create Feature…", "", !locked, |this, _, window, cx| {
                     this.create_feature(window, cx)
                 }),
                 command("menu-blast", "BLAST…", "Search NCBI", true, |this, _, _, cx| this.blast(cx)),
             ]
         } else {
             let circular = self.doc.circular;
-            let movable = self.head > 0 && self.head < self.doc.len();
+            let movable = !locked && self.head > 0 && self.head < self.doc.len();
             vec![
-                command("menu-paste", "Paste", "Ctrl+V", true, |this, _, _, cx| this.paste(cx)),
+                command("menu-paste", "Paste", "Ctrl+V", !locked, |this, _, _, cx| this.paste(cx)),
                 command(
                     "menu-reindex",
                     "Reindex",
@@ -1102,7 +1198,7 @@ impl SeqEditor {
             (true, "v") => self.paste(cx),
             (true, "z") | (true, "y") => {
                 let undo = ks.key == "z" && !m.shift;
-                if !self.locked(self.doc.step_blocked(undo), cx) {
+                if !self.read_only() && !self.locked(self.doc.step_blocked(undo), cx) {
                     if undo {
                         self.doc.undo();
                     } else {
@@ -1137,7 +1233,7 @@ impl SeqEditor {
                         let at = self.delete_selection();
                         self.set_cursor(at, false);
                     }
-                } else if self.head > 0 && !self.locked(self.doc.delete_blocked(self.head - 1, self.head), cx) {
+                } else if self.head > 0 && !self.read_only() && !self.locked(self.doc.delete_blocked(self.head - 1, self.head), cx) {
                     self.doc.delete(self.head - 1, self.head);
                     self.set_cursor(self.head - 1, false);
                 }
@@ -1148,7 +1244,7 @@ impl SeqEditor {
                         let at = self.delete_selection();
                         self.set_cursor(at, false);
                     }
-                } else if self.head < len && !self.locked(self.doc.delete_blocked(self.head, self.head + 1), cx) {
+                } else if self.head < len && !self.read_only() && !self.locked(self.doc.delete_blocked(self.head, self.head + 1), cx) {
                     self.doc.delete(self.head, self.head + 1);
                 }
             }
@@ -1382,12 +1478,259 @@ impl SeqEditor {
         cx.notify();
     }
 
+    // ----- find --------------------------------------------------------------------
+
+    fn find_open(&self) -> bool {
+        self.find.as_ref().is_some_and(|f| f.open)
+    }
+
+    /// Ctrl+F: show the find bar, with its last query ready to be typed over.
+    pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The feature dialog covers the bar.
+        if self.dialog.is_some() {
+            return;
+        }
+        if self.find.is_none() {
+            let input = cx.new(|cx| TextInput::new("", "Bases, feature or position", cx));
+            let subscription = cx.subscribe(&input, |this, _, ev: &InputEvent, cx| match ev {
+                InputEvent::Changed => this.find_first(cx),
+                InputEvent::Submit | InputEvent::Down => this.find_step(true, cx),
+                InputEvent::Up => this.find_step(false, cx),
+                InputEvent::Tab { .. } => {}
+            });
+            self.find = Some(FindBar {
+                open: false,
+                input,
+                scope: find::Scope::default(),
+                from: 0,
+                found: None,
+                current: None,
+                _subscription: subscription,
+            });
+        }
+        let from = self.selection().start;
+        self.menu = None;
+        self.lock_chooser = None;
+        if let Some(f) = &mut self.find {
+            if !f.open {
+                f.open = true;
+                f.from = from;
+            }
+            f.input.update(cx, |input, cx| input.focus(window, cx));
+        }
+        cx.notify();
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(f) = &mut self.find {
+            f.open = false;
+        }
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
+    /// F3: go to the next or previous match without the find bar, or open the bar if
+    /// nothing has been searched for yet.
+    pub fn find_again(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        match self.find_results(cx) {
+            _ if self.dialog.is_some() => {}
+            Some(found) if !found.matches.is_empty() => self.find_step(forward, cx),
+            _ => self.open_find(window, cx),
+        }
+    }
+
+    /// What the find bar's query matches in the document as it is now.
+    fn find_results(&mut self, cx: &App) -> Option<Rc<find::Results>> {
+        let version = self.doc.version;
+        let f = self.find.as_mut()?;
+        let query = f.input.read(cx).text();
+        if let Some((v, q, s, found)) = &f.found {
+            if *v == version && q == query && *s == f.scope {
+                return Some(found.clone());
+            }
+        }
+        let found = Rc::new(find::search(&self.doc, query, f.scope));
+        f.found = Some((version, query.to_string(), f.scope, found.clone()));
+        f.current = None;
+        Some(found)
+    }
+
+    /// The query changed: show its first match from where the search started.
+    fn find_first(&mut self, cx: &mut Context<Self>) {
+        if let (Some(found), Some(f)) = (self.find_results(cx), &self.find) {
+            if let Some(i) = found.first_from(f.from) {
+                self.go_to_match(&found, i, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Go to the next or previous match, round from the last to the first. From a match
+    /// that is still selected that's its neighbour; otherwise it's the nearest to the cursor.
+    fn find_step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(found) = self.find_results(cx) else { return };
+        let n = found.matches.len();
+        let at = self.selection().start;
+        let target = match self.current_match(&found) {
+            Some(i) if forward => Some((i + 1) % n),
+            Some(i) => Some((i + n - 1) % n),
+            None if forward => found.next_from(at),
+            None => found.previous_from(at),
+        };
+        if let Some(i) = target {
+            self.go_to_match(&found, i, cx);
+            if let Some(f) = &mut self.find {
+                // Typing on refines the search from here.
+                f.from = found.matches[i].start as usize;
+            }
+        }
+    }
+
+    /// The match that is selected, if it was gone to.
+    fn current_match(&self, found: &find::Results) -> Option<usize> {
+        let i = self.find.as_ref()?.current?;
+        let (start, end) = found.matches.get(i)?.span(self.doc.len());
+        (self.selection() == Selection { start, end }).then_some(i)
+    }
+
+    fn go_to_match(&mut self, found: &find::Results, i: usize, cx: &mut Context<Self>) {
+        let (start, end) = found.matches[i].span(self.doc.len());
+        self.select(start, end, start > end, None, cx);
+        // Through the origin, `select` shows where the span ends, on the first row.
+        if start > end {
+            self.rows.scroll_to(ListOffset { item_ix: start / self.bases_per_row(), offset_in_item: px(0.0) });
+        }
+        if let Some(f) = &mut self.find {
+            f.current = Some(i);
+        }
+    }
+
+    fn find_bar(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let found = self.find_results(cx)?;
+        let f = self.find.as_ref().filter(|f| f.open)?;
+        let n = found.matches.len();
+        let current = self.current_match(&found);
+        let (status, failed) = match (&found.problem, n, current) {
+            (Some(why), ..) => (why.clone(), true),
+            _ if f.input.read(cx).text().trim().is_empty() => (String::new(), false),
+            (_, 0, _) => ("No matches".into(), true),
+            (_, _, None) => (format!("{} match{}", thousands(n), if n == 1 { "" } else { "es" }), false),
+            (_, _, Some(i)) => {
+                let of = format!("{} of {}", thousands(i + 1), thousands(n));
+                let what = match found.matches[i].what {
+                    find::What::Position => "position".into(),
+                    find::What::Bases(0) => "both strands".into(),
+                    find::What::Bases(s) => if s > 0 { "forward strand" } else { "reverse strand" }.into(),
+                    find::What::Feature(ix) => self
+                        .doc
+                        .features
+                        .get(ix as usize)
+                        .map_or(String::new(), |f| if f.label == f.kind { f.kind.clone() } else { format!("{} ({})", f.label, f.kind) }),
+                };
+                (format!("{of} · {what}"), false)
+            }
+        };
+        let scope = f.scope;
+        let chip = |id: &'static str, label: &'static str, s: find::Scope| {
+            let on = scope == s;
+            div()
+                .id(id)
+                .flex_none()
+                .px_2()
+                .py(px(1.0))
+                .rounded_sm()
+                .text_xs()
+                .cursor_pointer()
+                .when(on, |d| d.bg(theme::active()).text_color(theme::accent()))
+                .when(!on, |d| d.text_color(theme::muted_text()).hover(|s| s.bg(theme::hover())))
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(f) = &mut this.find {
+                        f.scope = s;
+                    }
+                    this.find_first(cx);
+                }))
+        };
+        let button = |id: &'static str, label: &'static str| {
+            div()
+                .id(id)
+                .flex_none()
+                .px_2()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_color(if n == 0 && id != "find-close" { theme::ruler() } else { theme::text() })
+                .hover(|s| s.bg(theme::hover()))
+                .child(label)
+        };
+        Some(
+            div()
+                .id("find-bar")
+                .flex()
+                .flex_row()
+                .flex_none()
+                .items_center()
+                .gap_2()
+                .h(px(36.0))
+                .px_3()
+                .overflow_hidden()
+                .bg(theme::panel())
+                .border_b_1()
+                .border_color(theme::border())
+                .text_sm()
+                // Clicks here leave the focus in the field, and keys it doesn't use
+                // mustn't edit the sequence. Ctrl+S is still the editor's.
+                .on_mouse_down(MouseButton::Left, cx.listener(|_, _, window, cx| {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }))
+                .capture_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                    if ev.keystroke.key == "enter" && ev.keystroke.modifiers.shift {
+                        cx.stop_propagation();
+                        this.find_step(false, cx);
+                    }
+                }))
+                .on_key_down(|ev: &KeyDownEvent, _, cx| {
+                    let m = ev.keystroke.modifiers;
+                    if !((m.control || m.platform) && ev.keystroke.key == "s") {
+                        cx.stop_propagation();
+                    }
+                })
+                .child(div().w(px(260.0)).min_w(px(120.0)).flex_shrink().child(f.input.clone()))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_none()
+                        .gap(px(2.0))
+                        .child(chip("find-all", "All", find::Scope::All))
+                        .child(chip("find-bases", "Bases", find::Scope::Bases))
+                        .child(chip("find-features", "Features", find::Scope::Features)),
+                )
+                .child(button("find-previous", "‹").on_click(cx.listener(|this, _, _, cx| this.find_step(false, cx))))
+                .child(button("find-next", "›").on_click(cx.listener(|this, _, _, cx| this.find_step(true, cx))))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_xs()
+                        .text_color(if failed { theme::error() } else { theme::muted_text() })
+                        .child(status),
+                )
+                .child(button("find-close", "×").on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))))
+                .into_any_element(),
+        )
+    }
+
     fn status_bar(&self) -> impl IntoElement {
         let sel = self.selection();
         let mut items: Vec<String> = vec![
             format!("BASES {}", thousands(self.doc.len())),
             if self.doc.circular { "CIRCULAR".into() } else { "LINEAR".into() },
         ];
+        if self.doc.locked {
+            items.push("LOCKED".into());
+        }
         if sel.is_empty() {
             items.push(format!("CURSOR {}", thousands(self.head)));
         } else {
@@ -1441,15 +1784,20 @@ impl SeqEditor {
             .text_sm()
             .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(self.doc.name.clone()))
             .child(div().text_color(theme::muted_text()).text_xs().child(format!(
-                "{} · {} bp · {} features · {}{}",
+                "{} · {} bp · {} features · {}{}{}",
                 if self.doc.circular { "circular" } else { "linear" },
                 thousands(self.doc.len()),
                 self.doc.features.len(),
                 self.doc.format.name(),
-                if self.doc.format.writable() { "" } else { " (read-only)" }
+                if self.doc.format.writable() { "" } else { " (read-only)" },
+                if self.doc.locked { " · locked" } else { "" }
             )))
             .child(div().flex_1())
-            .child(div().text_xs().text_color(theme::muted_text()).child("Type A/C/G/T to edit · Ctrl+Shift+C copies reverse complement"))
+            .child(div().text_xs().text_color(theme::muted_text()).child(if self.doc.locked {
+                "Locked · unlock in Sequence Info to edit"
+            } else {
+                "Type A/C/G/T to edit · Ctrl+Shift+C copies reverse complement"
+            }))
             .child(button("zoom-out", "−").on_click(cx.listener(|this, _, _, cx| this.zoom(-1.0, cx))))
             .child(button("zoom-in", "+").on_click(cx.listener(|this, _, _, cx| this.zoom(1.0, cx))))
     }
@@ -1488,6 +1836,8 @@ impl Render for SeqEditor {
             locks: Rc::new(self.doc.locks().to_vec()),
             sites: self.enzyme_sites(),
             cut_rows: cut_rows.clone(),
+            marks: self.variant_marks(),
+            found: self.find_results(cx).filter(|_| self.find_open()),
         };
 
         let me: Entity<Self> = cx.entity();
@@ -1560,14 +1910,17 @@ impl Render for SeqEditor {
             .bg(theme::editor_bg())
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
-            .on_action(cx.listener(|this, _: &Dismiss, _, cx| {
+            .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
                 if this.menu.take().is_some() {
                     cx.notify();
+                } else if this.find_open() {
+                    this.close_find(window, cx);
                 } else {
                     cx.propagate();
                 }
             }))
             .child(self.toolbar(cx))
+            .children(self.find_bar(cx))
             .child(div().relative().flex_1().min_h_0().child(measure).child(rows).child(scrollbar))
             .child(self.status_bar())
             .children(self.context_menu(cx))
@@ -1672,12 +2025,25 @@ fn paint_row(ctx: &RowCtx, row: usize, bounds: Bounds<Pixels>, hitbox: Hitbox, w
     let y_bot = y_top + m.line_h;
     let rect = |x0: f32, y0: f32, w: f32, h: f32| Bounds::new(point(px(x0), px(y0)), size(px(w), px(h)));
 
+    // Find's matches, with the selection (the current match) over them.
+    for r in ctx.found.iter().flat_map(|f| f.highlights_in(row_start, row_end)) {
+        let (sa, sb) = (r.start.max(row_start), r.end.min(row_end));
+        let w = (sb - sa) as f32 * m.char_w;
+        window.paint_quad(fill(rect(col(sa), y_top, w, 2.0 * m.line_h), find_colour().opacity(0.3)).corner_radii(px(2.0)));
+    }
+
     // Selection behind both strands.
     let sel = &ctx.selection;
     for part in sel.parts(len) {
         let (sa, sb) = (part.start.max(row_start), part.end.min(row_end));
         if sa < sb {
-            window.paint_quad(fill(rect(col(sa), y_top, (sb - sa) as f32 * m.char_w, 2.0 * m.line_h), theme::selection()));
+            let w = (sb - sa) as f32 * m.char_w;
+            if ctx.found.is_some() {
+                // Off the highlights, and underlined, so the current match stands out.
+                window.paint_quad(fill(rect(col(sa), y_top, w, 2.0 * m.line_h), theme::editor_bg()));
+                window.paint_quad(fill(rect(col(sa), y_top + 2.0 * m.line_h, w, 2.0), theme::accent()));
+            }
+            window.paint_quad(fill(rect(col(sa), y_top, w, 2.0 * m.line_h), theme::selection()));
         }
     }
 
@@ -1706,6 +2072,7 @@ fn paint_row(ctx: &RowCtx, row: usize, bounds: Bounds<Pixels>, hitbox: Hitbox, w
     }
 
     paint_cuts(ctx, row, ox, oy, window, cx);
+    paint_marks(ctx, row, ox, oy, window);
 
     // Cursor: a boundary position belongs to the row it starts, except the very end.
     let c = ctx.cursor;
@@ -2135,5 +2502,47 @@ mod translation_tests {
         }
         let other = Feature { kind: "promoter".into(), label: String::new(), segments: vec![(0, 30)], strand: 1, source: None };
         assert!(translation(&doc.seq, &other).is_empty());
+    }
+}
+
+/// Sequencing variants: a bar under the bottom strand (in the gap above the ruler) and
+/// a tint over the bases, or a caret between bases for an insertion.
+fn paint_marks(ctx: &RowCtx, row: usize, ox: f32, oy: f32, window: &mut Window) {
+    if ctx.marks.is_empty() {
+        return;
+    }
+    let m = ctx.m;
+    let bpr = ctx.layout.bases_per_row;
+    let row_start = row * bpr;
+    let row_end = (row_start + bpr).min(ctx.seq.len());
+    if row_start >= row_end {
+        return;
+    }
+    let col = |i: usize| ox + (i as f32 - row_start as f32) * m.char_w;
+    let rect = |x0: f32, y0: f32, w: f32, h: f32| Bounds::new(point(px(x0), px(y0)), size(px(w), px(h)));
+    let y_top = oy + PAD_TOP;
+    let y_gap = y_top + 2.0 * m.line_h;
+    // Sorted by start; long gaps can reach in from far back, so scan from the top.
+    for k in ctx.marks.iter() {
+        if k.start > row_end {
+            break;
+        }
+        let c = crate::sequencing::colour(k.kind);
+        if k.start == k.end {
+            if k.start >= row_start && k.start <= row_end {
+                let x = col(k.start);
+                window.paint_quad(fill(rect(x - 1.0, y_top - 2.0, 2.0, 2.0 * m.line_h + 4.0), c));
+                window.paint_quad(fill(rect(x - 3.0, y_top - 3.0, 6.0, 2.0), c));
+                window.paint_quad(fill(rect(x - 3.0, y_gap + 1.0, 6.0, 2.0), c));
+            }
+            continue;
+        }
+        let (sa, sb) = (k.start.max(row_start), k.end.min(row_end));
+        if sa >= sb {
+            continue;
+        }
+        let w = (sb - sa) as f32 * m.char_w;
+        window.paint_quad(fill(rect(col(sa), y_top, w, 2.0 * m.line_h), c.opacity(0.16)));
+        window.paint_quad(fill(rect(col(sa), y_gap + 0.5, w, RULER_GAP - 1.0), c));
     }
 }

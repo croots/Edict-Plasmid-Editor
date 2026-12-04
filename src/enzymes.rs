@@ -47,7 +47,7 @@ pub fn by_name(name: &str) -> Option<usize> {
 }
 
 /// Bit mask of the bases an IUPAC code stands for (A=1, C=2, G=4, T=8); 0 if not one.
-fn mask(b: u8) -> u8 {
+pub(crate) fn mask(b: u8) -> u8 {
     match b.to_ascii_uppercase() {
         b'A' => 1,
         b'C' => 2,

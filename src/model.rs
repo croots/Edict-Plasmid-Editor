@@ -15,8 +15,10 @@ use crate::edna::{self, SavePoint, Structure};
 use crate::genetic_code;
 use crate::snapgene;
 
-/// A feature reduced to what the editor draws: half-open `[start, end)` segments in
-/// sequence order. A feature that wraps the origin of a circular sequence is two segments.
+/// A feature reduced to what the editor draws: half-open `[start, end)` segments in the
+/// order the forward strand reads them, whichever strand the feature is on. That is
+/// ascending, except past the origin of a circular sequence: a feature that wraps is
+/// `[(a, len), (0, b)]`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Feature {
     pub kind: String,
@@ -37,6 +39,14 @@ impl Feature {
             .filter_map(|v| v.trim().split_once(':'))
             .map(|(s, c)| (s.to_string(), c.to_string()))
             .collect()
+    }
+
+    /// A feature with these qualifiers (a `/label` is added from `label`).
+    pub fn with_qualifiers(kind: &str, label: &str, segments: Vec<(usize, usize)>, strand: i8, qualifiers: Vec<(&str, String)>) -> Feature {
+        let mut qs = vec![("label".into(), Some(label.to_string()))];
+        qs.extend(qualifiers.into_iter().map(|(k, v)| (k.to_string().into(), Some(v))));
+        let source = segments_location(&segments, strand).map(|location| GbFeature { kind: kind.to_string().into(), location, qualifiers: qs });
+        Feature { kind: kind.into(), label: label.into(), segments, strand, source }
     }
 
     /// The feature's GenBank qualifiers, made (with just its label) if it had none.
@@ -176,9 +186,16 @@ pub enum Op {
         bytes: usize,
     },
     RemoveStructure { id: String, name: String },
+    /// A sequencing run was added. Its reads are kept with the document, not in the log.
+    AddRun { id: String, name: String, platform: String, reads: usize },
+    RemoveRun { id: String, name: String },
     LinkStructure { id: String, name: String, before: edna::ChainLinking, after: edna::ChainLinking },
     /// The record took a new name (Save As).
     Rename { before: String, after: String },
+    /// The sequence was made circular, or linear.
+    SetTopology { circular: bool },
+    /// The document was locked against editing, or unlocked.
+    SetLocked { locked: bool },
     /// Logged just before a step's base edits: the features, as they were before it,
     /// that the edits changed other than by moving them (cut short, dropped, given a
     /// new translation, split at a new origin). With it, reading the log backwards
@@ -214,7 +231,9 @@ impl Op {
                 Op::LinkStructure { id: id.clone(), name: name.clone(), before: *after, after: *before }
             }
             Op::Rename { before, after } => Op::Rename { before: after.clone(), after: before.clone() },
-            Op::AttachStructure { .. } | Op::RemoveStructure { .. } | Op::Features { .. } | Op::Revert { .. } => return None,
+            Op::SetTopology { circular } => Op::SetTopology { circular: !circular },
+            Op::SetLocked { locked } => Op::SetLocked { locked: !locked },
+            Op::AttachStructure { .. } | Op::RemoveStructure { .. } | Op::AddRun { .. } | Op::RemoveRun { .. } | Op::Features { .. } | Op::Revert { .. } => return None,
         })
     }
 
@@ -223,7 +242,7 @@ impl Op {
         matches!(self, Op::Features { .. })
     }
 
-    /// Undo steps only hold sequence and feature changes, which always reverse.
+    /// Undo steps only hold sequence, topology and feature changes, which always reverse.
     fn inverse(&self) -> Op {
         self.reversal().unwrap_or_else(|| self.clone())
     }
@@ -259,6 +278,7 @@ pub fn author() -> Option<String> {
 struct Snapshot {
     seq: Rc<Vec<u8>>,
     features: Rc<Vec<Feature>>,
+    circular: bool,
 }
 
 pub struct Document {
@@ -266,6 +286,9 @@ pub struct Document {
     pub name: String,
     pub format: Format,
     pub circular: bool,
+    /// Locked against editing (the Sequence Info pane): every change is refused until
+    /// it is unlocked. Only `.edna` keeps it. Not to be confused with `locks`.
+    pub locked: bool,
     pub seq: Rc<Vec<u8>>,
     pub features: Rc<Vec<Feature>>,
     /// Bumped on every change; layout caches key on it.
@@ -280,6 +303,12 @@ pub struct Document {
     pub saves: Vec<SavePoint>,
     /// Attached 3D structures. Only `.edna` keeps them.
     pub structures: Vec<Structure>,
+    /// Sequencing runs aligned to this sequence. Only `.edna` keeps them.
+    pub runs: Vec<crate::seq::Run>,
+    /// Bumped when a run or its review changes, for views that mark variants.
+    pub runs_gen: u64,
+    /// [`crate::seq::ref_hash`] of the bases at a version.
+    ref_hash: std::cell::RefCell<Option<(u64, std::sync::Arc<str>)>>,
     /// Problems found while loading that didn't stop the file opening.
     pub warnings: Vec<String>,
     record: Option<Seq>,
@@ -314,11 +343,13 @@ impl Document {
         if edna::looks_like_zip(&bytes) {
             let b = edna::read(&bytes).context("reading .edna file")?;
             let mut doc = Self::from_record(path, b.record, Format::Native);
+            doc.locked = b.locked;
             doc.revision = b.revision;
             doc.history = b.history;
             doc.saves = b.saves;
             doc.extras = b.extras;
             doc.structures = b.structures;
+            doc.runs = b.runs;
             doc.warnings = b.warnings;
             return Ok(doc);
         }
@@ -345,6 +376,7 @@ impl Document {
             name: file_stem(path),
             format,
             circular: false,
+            locked: false,
             seq: Rc::new(Vec::new()),
             features: Rc::new(Vec::new()),
             version: 0,
@@ -357,6 +389,9 @@ impl Document {
             record: None,
             extras: Vec::new(),
             structures: Vec::new(),
+            runs: Vec::new(),
+            runs_gen: 0,
+            ref_hash: std::cell::RefCell::new(None),
             undo: Vec::new(),
             redo: Vec::new(),
             locks: Vec::new(),
@@ -374,7 +409,7 @@ impl Document {
             .features
             .iter()
             .filter(|f| f.kind != "source")
-            .filter_map(|f| convert_feature(f, len))
+            .filter_map(|f| convert_feature(f, len, record.topology == Topology::Circular))
             .collect();
         hide_redundant_genes(&mut features);
         let mut doc = Self::blank(path, format);
@@ -455,7 +490,7 @@ impl Document {
     }
 
     fn snapshot(&self) -> Snapshot {
-        Snapshot { seq: self.seq.clone(), features: self.features.clone() }
+        Snapshot { seq: self.seq.clone(), features: self.features.clone(), circular: self.circular }
     }
 
     fn log(&mut self, op: Op) {
@@ -537,16 +572,30 @@ impl Document {
         self.delete_blocked(start.min(self.len()), self.len()).or_else(|| self.delete_blocked(0, end))
     }
 
+    /// The lock making the sequence circular, or linear, would break: one that runs
+    /// through the origin has no place on a linear sequence.
+    pub fn topology_blocked(&self, circular: bool) -> Option<u64> {
+        if circular { None } else { self.locks.iter().find(|l| l.wraps()).map(|l| l.id) }
+    }
+
+    /// The lock a step that logs `ops` would break.
+    fn ops_blocked(&self, ops: &[Op]) -> Option<u64> {
+        let topology = ops.iter().find_map(|op| match op {
+            Op::SetTopology { circular } => self.topology_blocked(*circular),
+            _ => None,
+        });
+        topology.or_else(|| locks::through(&self.locks, ops, self.len()).err())
+    }
+
     /// The lock undoing (or redoing) the last step would break.
     pub fn step_blocked(&self, undo: bool) -> Option<u64> {
-        let ops = self.step_ops(undo)?;
-        locks::through(&self.locks, &ops, self.len()).err()
+        self.ops_blocked(&self.step_ops(undo)?)
     }
 
     /// The lock reverting to `rev` would break.
     pub fn revert_blocked(&self, rev: u64) -> Option<u64> {
-        let (_, _, ops) = self.revert_plan(rev)?;
-        locks::through(&self.locks, &ops, self.len()).err()
+        let (_, _, _, ops) = self.revert_plan(rev)?;
+        self.ops_blocked(&ops)
     }
 
     fn move_locks(&mut self, ops: &[Op], len_before: usize) {
@@ -560,7 +609,7 @@ impl Document {
     /// Insert `bases` at cursor position `pos` (0..=len). Features that contain the
     /// insertion point grow; features after it shift. Does nothing inside a lock.
     pub fn insert(&mut self, pos: usize, bases: &[u8]) {
-        if bases.is_empty() || self.insert_blocked(pos).is_some() {
+        if self.locked || bases.is_empty() || self.insert_blocked(pos).is_some() {
             return;
         }
         let before = self.snapshot();
@@ -593,7 +642,7 @@ impl Document {
 
     /// Delete `[a, b)`. Features shrink; ones left empty are removed.
     pub fn delete(&mut self, a: usize, b: usize) {
-        if a >= b || self.delete_blocked(a, b).is_some() {
+        if self.locked || a >= b || self.delete_blocked(a, b).is_some() {
             return;
         }
         let before = self.snapshot();
@@ -607,7 +656,7 @@ impl Document {
         let len = self.len();
         let start = start.min(len);
         let end = end.min(start);
-        if (start == len && end == 0) || self.delete_across_origin_blocked(start, end).is_some() {
+        if self.locked || (start == len && end == 0) || self.delete_across_origin_blocked(start, end).is_some() {
             return;
         }
         let before = self.snapshot();
@@ -620,6 +669,44 @@ impl Document {
             ops.extend(self.apply_delete(0, end));
         }
         self.changed(before, ops);
+    }
+
+    /// Replace each `[start, end)` with its bases, then add `features` (in the final
+    /// coordinates), all as one undo step. Ranges mustn't overlap; they're applied
+    /// right to left so each one's coordinates hold. False (and nothing changes) if a
+    /// lock covers any of them, or the document is locked.
+    pub fn apply_changes(&mut self, mut edits: Vec<(usize, usize, Vec<u8>)>, features: Vec<Feature>) -> bool {
+        if self.locked {
+            return false;
+        }
+        edits.sort_by_key(|e| std::cmp::Reverse(e.0));
+        let len = self.len();
+        if edits.iter().any(|(a, b, _)| a > b || *b > len) || edits.windows(2).any(|w| w[1].1 > w[0].0) {
+            return false;
+        }
+        let blocked = |(a, b, bases): &(usize, usize, Vec<u8>)| {
+            (a < b && self.delete_blocked(*a, *b).is_some()) || (!bases.is_empty() && self.insert_blocked(*a).is_some())
+        };
+        if edits.iter().any(blocked) || (edits.is_empty() && features.is_empty()) {
+            return false;
+        }
+        let before = self.snapshot();
+        let mut ops = Vec::new();
+        for (a, b, bases) in edits {
+            if a < b {
+                ops.extend(self.apply_delete(a, b));
+            }
+            if !bases.is_empty() {
+                ops.extend(self.apply_insert(a, &bases));
+            }
+        }
+        for f in features.into_iter().filter(|f| !f.segments.is_empty()) {
+            let f = self.encoded(f);
+            ops.push(Op::AddFeature { ix: self.features.len(), feature: FeatureRecord::of(&f) });
+            Rc::make_mut(&mut self.features).push(f);
+        }
+        self.changed(before, ops);
+        true
     }
 
     fn apply_delete(&mut self, a: usize, b: usize) -> Vec<Op> {
@@ -677,7 +764,7 @@ impl Document {
 
     /// Add a feature as one undo step.
     pub fn add_feature(&mut self, feature: Feature) {
-        if feature.segments.is_empty() {
+        if self.locked || feature.segments.is_empty() {
             return;
         }
         let feature = self.encoded(feature);
@@ -700,7 +787,7 @@ impl Document {
             .map(|(ix, f)| (ix, self.encoded(f)))
             .collect();
         let add: Vec<_> = add.into_iter().filter(|f| !f.segments.is_empty()).map(|f| self.encoded(f)).collect();
-        if replace.is_empty() && add.is_empty() {
+        if self.locked || (replace.is_empty() && add.is_empty()) {
             return;
         }
         let before = self.snapshot();
@@ -722,6 +809,9 @@ impl Document {
 
     /// Change how structure `id` links its chains. Not an undo step.
     pub fn set_structure_linking(&mut self, id: &str, linking: edna::ChainLinking) {
+        if self.locked {
+            return;
+        }
         let Some(s) = self.structures.iter_mut().find(|s| s.id == id && s.linking != linking) else { return };
         let op = Op::LinkStructure { id: s.id.clone(), name: s.name.clone(), before: s.linking, after: linking };
         s.linking = linking;
@@ -730,7 +820,7 @@ impl Document {
 
     /// Remove feature `ix` as one undo step. The bases stay.
     pub fn remove_feature(&mut self, ix: usize) {
-        if ix >= self.features.len() {
+        if self.locked || ix >= self.features.len() {
             return;
         }
         let before = self.snapshot();
@@ -744,7 +834,7 @@ impl Document {
     /// `origin` to the end, so replaying the log still reproduces the sequence.
     pub fn set_origin(&mut self, origin: usize) {
         let len = self.len();
-        if !self.circular || origin == 0 || origin >= len {
+        if self.locked || !self.circular || origin == 0 || origin >= len {
             return;
         }
         let before = self.snapshot();
@@ -764,7 +854,7 @@ impl Document {
                     segs.push((ns, ns + (e - s)));
                 }
             }
-            segs.sort_unstable();
+            // The order stays: it is the order the feature is read in.
             let mut merged: Vec<(usize, usize)> = Vec::with_capacity(segs.len());
             for seg in segs {
                 match merged.last_mut() {
@@ -779,9 +869,55 @@ impl Document {
         self.changed(before, ops);
     }
 
+    /// Make the sequence circular, or linear, as one undo step. On a circular sequence,
+    /// features listed from base 1 to the last base are read through the origin. Going
+    /// linear leaves every feature reading the same bases. False if nothing changed.
+    pub fn set_circular(&mut self, circular: bool) -> bool {
+        if self.locked || self.circular == circular || self.topology_blocked(circular).is_some() {
+            return false;
+        }
+        let before = self.snapshot();
+        self.circular = circular;
+        let mut ops = vec![Op::SetTopology { circular }];
+        if circular {
+            let len = self.len();
+            let mut turned = Vec::new();
+            for (ix, f) in Rc::make_mut(&mut self.features).iter_mut().enumerate() {
+                let was = f.segments.clone();
+                restore_wrap(&mut f.segments, len);
+                if f.segments != was {
+                    turned.push(ix);
+                }
+            }
+            self.reencode(&turned);
+            ops.extend(turned.into_iter().map(|ix| Op::EditFeature {
+                ix,
+                before: FeatureRecord::of(&before.features[ix]),
+                after: FeatureRecord::of(&self.features[ix]),
+            }));
+        }
+        self.changed(before, ops);
+        true
+    }
+
+    /// Lock the document against editing, or unlock it. Logged, but not an undo step.
+    pub fn set_locked(&mut self, locked: bool) {
+        if self.locked == locked {
+            return;
+        }
+        self.locked = locked;
+        let dirty = self.dirty;
+        self.changed_for_good(Op::SetLocked { locked });
+        // Other formats can't keep it, so there's nothing to save.
+        self.dirty = dirty || self.format == Format::Native;
+    }
+
     /// Attach a structure. Not an undo step (undo covers the sequence and features),
     /// but it is logged and marks the document changed so it gets saved.
     pub fn add_structure(&mut self, structure: Structure) {
+        if self.locked {
+            return;
+        }
         let op = Op::AttachStructure {
             id: structure.id.clone(),
             name: structure.name.clone(),
@@ -794,7 +930,7 @@ impl Document {
     }
 
     pub fn remove_structure(&mut self, ix: usize) {
-        if ix >= self.structures.len() {
+        if self.locked || ix >= self.structures.len() {
             return;
         }
         let s = self.structures.remove(ix);
@@ -814,6 +950,47 @@ impl Document {
             self.log(op);
         }
         self.changed_for_good(Op::RemoveStructure { id: s.id, name: s.name });
+    }
+
+    // ----- sequencing runs ---------------------------------------------------------
+
+    /// Add a sequencing run. Like a structure: logged and saved, but not an undo step.
+    pub fn add_run(&mut self, run: crate::seq::Run) {
+        if self.locked {
+            return;
+        }
+        let op = Op::AddRun { id: run.id.clone(), name: run.name.clone(), platform: run.platform.name().into(), reads: run.stats.reads };
+        self.runs.push(run);
+        self.runs_gen += 1;
+        self.changed_for_good(op);
+    }
+
+    pub fn remove_run(&mut self, ix: usize) {
+        if self.locked || ix >= self.runs.len() {
+            return;
+        }
+        let r = self.runs.remove(ix);
+        self.runs_gen += 1;
+        self.changed_for_good(Op::RemoveRun { id: r.id, name: r.name });
+    }
+
+    /// A run's review state or settings changed: save it, redraw marks; not logged.
+    pub fn runs_touched(&mut self) {
+        self.runs_gen += 1;
+        self.dirty = true;
+    }
+
+    /// The hash runs compare against to tell whether the bases changed under them.
+    pub fn ref_hash(&self) -> std::sync::Arc<str> {
+        let mut cache = self.ref_hash.borrow_mut();
+        match &*cache {
+            Some((v, h)) if *v == self.version => h.clone(),
+            _ => {
+                let h: std::sync::Arc<str> = crate::seq::ref_hash(&self.seq).into();
+                *cache = Some((self.version, h.clone()));
+                h
+            }
+        }
     }
 
     /// The bases and features as they were at revision `rev`, read back from the log
@@ -846,36 +1023,59 @@ impl Document {
             }
             fs = features_before(fs, &h[i].op, changed);
         }
+        // Older logs list the segments of a feature that wraps in ascending order.
+        if self.circular_at(rev) {
+            for f in fs.iter_mut() {
+                restore_wrap(&mut f.segments, seq.len());
+            }
+        }
         (seq, fs)
     }
 
-    /// Put the bases and features back as they were at revision `rev`, as one undo
-    /// step. Attached structures stay as they are. False if nothing would change.
+    /// Whether the sequence was circular at revision `rev`.
+    fn circular_at(&self, rev: u64) -> bool {
+        self.history
+            .iter()
+            .filter(|e| e.rev > rev)
+            .find_map(|e| match e.op {
+                Op::SetTopology { circular } => Some(!circular),
+                _ => None,
+            })
+            .unwrap_or(self.circular)
+    }
+
+    /// Put the bases, topology and features back as they were at revision `rev`, as one
+    /// undo step. Attached structures stay as they are. False if nothing would change.
     pub fn revert_to(&mut self, rev: u64) -> bool {
-        if self.revert_blocked(rev).is_some() {
+        if self.locked || self.revert_blocked(rev).is_some() {
             return false;
         }
-        let Some((seq, features, ops)) = self.revert_plan(rev) else { return false };
+        let Some((seq, features, circular, ops)) = self.revert_plan(rev) else { return false };
         let before = self.snapshot();
         self.seq = Rc::new(seq);
         self.features = Rc::new(features);
+        self.circular = circular;
         self.changed(before, ops);
         true
     }
 
-    /// What reverting to `rev` would change: the bases and features it restores, and
-    /// the ops it logs. None if nothing would change.
-    fn revert_plan(&self, rev: u64) -> Option<(Vec<u8>, Vec<Feature>, Vec<Op>)> {
+    /// What reverting to `rev` would change: the bases, features and topology it
+    /// restores, and the ops it logs. None if nothing would change.
+    fn revert_plan(&self, rev: u64) -> Option<(Vec<u8>, Vec<Feature>, bool, Vec<Op>)> {
         if rev >= self.revision {
             return None;
         }
         let (seq, features) = self.state_at(rev);
         let now: Vec<FeatureRecord> = self.features.iter().map(FeatureRecord::of).collect();
         let then: Vec<FeatureRecord> = features.iter().map(FeatureRecord::of).collect();
-        if seq == *self.seq && now == then {
+        let circular = self.circular_at(rev);
+        if seq == *self.seq && now == then && circular == self.circular {
             return None;
         }
         let mut ops = vec![Op::Revert { to: rev }];
+        if circular != self.circular {
+            ops.push(Op::SetTopology { circular });
+        }
         if seq != *self.seq {
             // The base edits are logged as the bases that differ; the feature steps
             // below then run from the current features to the old ones.
@@ -902,7 +1102,7 @@ impl Document {
         for ix in now.len()..then.len() {
             ops.push(Op::AddFeature { ix, feature: then[ix].clone() });
         }
-        Some((seq, features, ops))
+        Some((seq, features, circular, ops))
     }
 
     pub fn undo(&mut self) -> bool {
@@ -928,7 +1128,7 @@ impl Document {
     }
 
     fn step(&mut self, undo: bool) -> bool {
-        if self.step_blocked(undo).is_some() {
+        if self.locked || self.step_blocked(undo).is_some() {
             return false;
         }
         let Some(logged) = self.step_ops(undo) else { return false };
@@ -953,6 +1153,7 @@ impl Document {
         }
         self.seq = snap.seq;
         self.features = snap.features;
+        self.circular = snap.circular;
         self.version += 1;
         self.dirty = true;
         true
@@ -985,9 +1186,11 @@ impl Document {
                 out = edna::write(edna::BundleRef {
                     record: &self.genbank_record(),
                     revision: self.revision,
+                    locked: self.locked,
                     history: &self.history,
                     saves: &saves,
                     structures: &self.structures,
+                    runs: &self.runs,
                     extras: &self.extras,
                 })?;
             }
@@ -1003,9 +1206,7 @@ impl Document {
         if record.molecule_type.is_none() {
             record.molecule_type = Some("DNA".into());
         }
-        if self.record.is_none() {
-            record.topology = if self.circular { Topology::Circular } else { Topology::Linear };
-        }
+        record.topology = if self.circular { Topology::Circular } else { Topology::Linear };
         record.seq = self.seq.to_vec();
         record.len = Some(record.seq.len());
         record.features.retain(|f| f.kind == "source");
@@ -1075,24 +1276,59 @@ fn conventional_case(mut seq: Vec<u8>) -> Vec<u8> {
     }
     seq
 }
-fn convert_feature(f: &GbFeature, len: usize) -> Option<Feature> {
+fn convert_feature(f: &GbFeature, len: usize, circular: bool) -> Option<Feature> {
     let (mut segments, strand) = location_segments(&f.location);
     segments.retain(|(s, e)| s < e && *e <= len);
     if segments.is_empty() {
         return None;
     }
-    segments.sort_unstable();
+    if circular {
+        restore_wrap(&mut segments, len);
+    }
     let label = feature_label(f);
     Some(Feature { kind: f.kind.to_string(), label, segments, strand, source: Some(f.clone()) })
 }
 
-/// A GenBank location as half-open segments in file order, plus its strand.
+/// Put segments that run through the origin of a circular sequence in reading order:
+/// ascending, starting after the widest gap.
+pub fn order_through_origin(segments: &mut [(usize, usize)], len: usize) {
+    segments.sort_unstable();
+    let (Some(first), Some(last)) = (segments.first(), segments.last()) else { return };
+    let mut widest = (len + first.0).saturating_sub(last.1);
+    let mut start = 0;
+    for i in 1..segments.len() {
+        let gap = segments[i].0.saturating_sub(segments[i - 1].1);
+        if gap > widest {
+            (widest, start) = (gap, i);
+        }
+    }
+    segments.rotate_left(start);
+}
+
+/// Edict used to write the segments of a feature that wraps in ascending order. Read
+/// ascending segments that reach both ends of a circular sequence as wrapping.
+fn restore_wrap(segments: &mut [(usize, usize)], len: usize) {
+    let ascending = segments.windows(2).all(|w| w[0].1 <= w[1].0);
+    if ascending && segments.first().is_some_and(|s| s.0 == 0) && segments.last().is_some_and(|s| s.1 == len) {
+        order_through_origin(segments, len);
+    }
+}
+
+/// A GenBank location as half-open segments in forward-strand reading order (see
+/// [`Feature`]), plus its strand. One that mixes strands is put in ascending order.
 /// Fuzzy ends are dropped; locations without ranges (gaps, between-base sites,
 /// references to other records) yield no segments.
 pub fn location_segments(loc: &Location) -> (Vec<(usize, usize)>, i8) {
-    let mut segments = Vec::new();
-    let mut strand = 1i8;
-    collect_segments(loc, &mut segments, &mut strand, false);
+    let mut parts = Vec::new();
+    collect_segments(loc, &mut parts);
+    let strand = parts.last().map_or(1, |p| p.2);
+    let mixed = parts.iter().any(|p| p.2 != strand);
+    let mut segments: Vec<_> = parts.into_iter().map(|(s, e, _)| (s, e)).collect();
+    if mixed {
+        segments.sort_unstable();
+    } else if strand < 0 {
+        segments.reverse();
+    }
     (segments, strand)
 }
 
@@ -1107,16 +1343,22 @@ pub fn segments_location(segments: &[(usize, usize)], strand: i8) -> Option<Loca
     Some(if strand < 0 { Location::Complement(Box::new(location)) } else { location })
 }
 
-fn collect_segments(loc: &Location, out: &mut Vec<(usize, usize)>, strand: &mut i8, complement: bool) {
+/// The ranges of `loc` as (start, end, strand), in the order its own strand reads them.
+fn collect_segments(loc: &Location, out: &mut Vec<(usize, usize, i8)>) {
     match loc {
-        Location::Range((a, _), (b, _)) => {
-            out.push((*a.max(&0) as usize, *b.max(&0) as usize));
-            *strand = if complement { -1 } else { 1 };
+        Location::Range((a, _), (b, _)) => out.push((*a.max(&0) as usize, *b.max(&0) as usize, 1)),
+        Location::Complement(inner) => {
+            // The other strand is read backwards.
+            let from = out.len();
+            collect_segments(inner, out);
+            out[from..].reverse();
+            for p in &mut out[from..] {
+                p.2 = -p.2;
+            }
         }
-        Location::Complement(inner) => collect_segments(inner, out, strand, !complement),
         Location::Join(parts) | Location::Order(parts) | Location::Bond(parts) | Location::OneOf(parts) => {
             for p in parts {
-                collect_segments(p, out, strand, complement);
+                collect_segments(p, out);
             }
         }
         _ => {}
@@ -1454,12 +1696,12 @@ mod tests {
     fn set_origin_rotates_sequence_and_features() {
         // Features: before the new origin, across it, after it, and one that wrapped.
         let mut d = doc("AACCGGTT", vec![(0, 2), (3, 6), (6, 8), (0, 1)]);
-        Rc::make_mut(&mut d.features)[3].segments = vec![(0, 1), (7, 8)];
+        Rc::make_mut(&mut d.features)[3].segments = vec![(7, 8), (0, 1)];
         d.circular = true;
         d.set_origin(4);
         assert_eq!(&d.seq[..], b"GGTTAACC");
         assert_eq!(d.features[0].segments, vec![(4, 6)]);
-        assert_eq!(d.features[1].segments, vec![(0, 2), (7, 8)]);
+        assert_eq!(d.features[1].segments, vec![(7, 8), (0, 2)]);
         assert_eq!(d.features[2].segments, vec![(2, 4)]);
         assert_eq!(d.features[3].segments, vec![(3, 5)]);
         // Replaying the logged ops on the old sequence gives the new one.
@@ -1475,6 +1717,91 @@ mod tests {
         assert!(d.undo());
         assert_eq!(&d.seq[..], b"AACCGGTT");
         assert_eq!(d.features[1].segments, vec![(3, 6)]);
+    }
+
+    #[test]
+    fn locations_read_in_strand_order() {
+        let segs = |l: &str| location_segments(&Location::from_gb_format(l).unwrap());
+        assert_eq!(segs("join(90..100,1..10)"), (vec![(89, 100), (0, 10)], 1));
+        assert_eq!(segs("complement(join(90..100,1..10))"), (vec![(89, 100), (0, 10)], -1));
+        // The same feature, with the complement written inside the join.
+        assert_eq!(segs("join(complement(1..10),complement(90..100))"), (vec![(89, 100), (0, 10)], -1));
+        assert_eq!(segs("join(complement(50..60),complement(20..30))"), (vec![(19, 30), (49, 60)], -1));
+        // Mixed strands have no single reading order.
+        assert_eq!(segs("join(complement(50..60),20..30)"), (vec![(19, 30), (49, 60)], 1));
+    }
+
+    #[test]
+    fn wraps_written_in_ascending_order_are_restored() {
+        let restored = |segs: &[(usize, usize)]| {
+            let mut s = segs.to_vec();
+            restore_wrap(&mut s, 100);
+            s
+        };
+        assert_eq!(restored(&[(0, 10), (89, 100)]), vec![(89, 100), (0, 10)]);
+        assert_eq!(restored(&[(0, 10), (15, 20), (89, 100)]), vec![(89, 100), (0, 10), (15, 20)]);
+        // Already in order, or not at the origin at all.
+        assert_eq!(restored(&[(89, 100), (0, 10)]), vec![(89, 100), (0, 10)]);
+        assert_eq!(restored(&[(1, 10), (89, 100)]), vec![(1, 10), (89, 100)]);
+    }
+
+    #[test]
+    fn features_through_the_origin_translate_and_save_in_order() {
+        // MKFGP*, read from either strand, with the origin moved to every base.
+        let gene = b"ATGAAATTTGGGCCCTAA".to_vec();
+        for strand in [1i8, -1] {
+            let coding = if strand > 0 { gene.clone() } else { reverse_complement(&gene) };
+            let text = format!("CCCCC{}CCCC", String::from_utf8(coding).unwrap());
+            for origin in 0..text.len() {
+                let mut d = doc(&text, vec![(5, 23)]);
+                Rc::make_mut(&mut d.features)[0].strand = strand;
+                d.circular = true;
+                d.set_origin(origin);
+                let check = |f: &Feature, seq: &[u8]| {
+                    assert_eq!(genetic_code::translate(seq, f).0, b"MKFGP*", "strand {strand}, origin {origin}");
+                };
+                check(&d.features[0], &d.seq);
+                // Through GenBank, and as an older Edict wrote it.
+                let gb = to_gb_feature(&d.features[0]);
+                assert_eq!(convert_feature(&gb, d.len(), true).unwrap().segments, d.features[0].segments);
+                let mut old = d.features[0].clone();
+                old.segments.sort_unstable();
+                check(&convert_feature(&to_gb_feature(&old), d.len(), true).unwrap(), &d.seq);
+            }
+        }
+    }
+
+    #[test]
+    fn a_spliced_gene_keeps_its_order_when_the_origin_is_in_an_intron() {
+        // ATGAAA in two exons, with the origin moved between them.
+        let mut d = doc("CCATGCCCCAAATAACC", vec![(2, 5)]);
+        Rc::make_mut(&mut d.features)[0].segments = vec![(2, 5), (9, 15)];
+        d.circular = true;
+        d.set_origin(7);
+        assert_eq!(d.features[0].segments, vec![(12, 15), (2, 8)]);
+        assert_eq!(genetic_code::translate(&d.seq, &d.features[0]).0, b"MK*");
+        let gb = to_gb_feature(&d.features[0]);
+        assert_eq!(convert_feature(&gb, d.len(), true).unwrap().segments, d.features[0].segments);
+    }
+
+    /// lacZα of a plasmid pasted into a new document, so recorded as linear.
+    #[test]
+    fn a_cds_entered_through_the_origin_of_a_linear_record_translates_and_reloads() {
+        let mut d = doc("GAATTCTATTTTCGATTTCAAATTTAAATGACCATGATTAC", vec![(0, 1)]);
+        assert!(!d.circular);
+        let n = d.len();
+        let segments = crate::feature_dialog::segments_from_spans(&[(n - 13, n), (1, 13)], &[], n, d.circular).unwrap();
+        Rc::make_mut(&mut d.features)[0].segments = segments.clone();
+        assert_eq!(genetic_code::translate(&d.seq, &d.features[0]).0, b"MTMITNSIF");
+        // In GenBank and the native format.
+        let again = convert_feature(&to_gb_feature(&d.features[0]), n, false).unwrap();
+        assert_eq!(again.segments, segments);
+        d.format = Format::Native;
+        let path = std::env::temp_dir().join(format!("edict-linear-wrap-{}.edna", std::process::id()));
+        std::fs::write(&path, d.serialize().unwrap()).unwrap();
+        let reopened = Document::open(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(reopened.unwrap().features[0].segments, segments);
     }
 
     #[test]
@@ -1709,5 +2036,107 @@ mod tests {
         // A wrapping lock can't go on a linear sequence.
         let mut l = doc("ACGT", vec![]);
         assert!(!l.lock(1, 3, 1));
+    }
+
+    #[test]
+    fn topology_can_be_switched_undone_and_reverted() {
+        // A CDS through the origin, as Edict used to store it in a linear file:
+        // ATG AAA CCC TGA with ATGAA at the end and ACCCTGA at the start.
+        let mut d = doc("ACCCTGAGGGGGGGGATGAA", vec![]);
+        d.add_feature(Feature { kind: "CDS".into(), label: "f".into(), segments: vec![(0, 7), (15, 20)], strand: 1, source: None });
+        let rev = d.revision;
+        assert!(!d.set_circular(false));
+        assert!(d.set_circular(true));
+        assert!(d.circular && d.dirty);
+        assert_eq!(d.features[0].segments, vec![(15, 20), (0, 7)]);
+        assert!(d.undo());
+        assert!(!d.circular);
+        assert_eq!(d.features[0].segments, vec![(0, 7), (15, 20)]);
+        assert!(d.redo());
+        assert!(d.circular);
+        assert_eq!(d.features[0].segments, vec![(15, 20), (0, 7)]);
+        assert!(d.revert_to(rev));
+        assert!(!d.circular);
+        assert_eq!(d.features[0].segments, vec![(0, 7), (15, 20)]);
+        assert!(d.undo());
+        // Going linear leaves features reading the same bases.
+        assert!(d.set_circular(false));
+        assert_eq!(d.features[0].segments, vec![(15, 20), (0, 7)]);
+    }
+
+    #[test]
+    fn topology_is_saved() {
+        let dir = std::env::temp_dir().join("edict-topology");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["t.edna", "t.gb"] {
+            let path = dir.join(name);
+            let mut d = Document::from_parts(&path, b"ACGTACGTACGT", vec![], false);
+            d.set_path(&path).unwrap();
+            d.save().unwrap();
+            for circular in [true, false] {
+                let mut d = Document::open(&path).unwrap();
+                assert!(d.set_circular(circular), "{name}");
+                d.save().unwrap();
+                assert_eq!(Document::open(&path).unwrap().circular, circular, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_task_lock_through_the_origin_keeps_the_sequence_circular() {
+        let mut d = doc("AAAACCCCGGGG", vec![]);
+        d.circular = true;
+        d.lock(1, 10, 2);
+        assert_eq!(d.topology_blocked(false), Some(1));
+        assert!(!d.set_circular(false));
+        assert!(d.circular);
+        d.unlock(1);
+        assert!(d.set_circular(false));
+        // Nor can undo, or a revert, take it linear under such a lock.
+        assert!(d.undo());
+        assert!(d.lock(2, 10, 2));
+        assert_eq!(d.step_blocked(false), Some(2));
+        assert!(!d.redo());
+    }
+
+    #[test]
+    fn a_locked_document_refuses_every_edit_until_unlocked() {
+        let path = std::env::temp_dir().join("edict-locked.edna");
+        let mut d = Document::from_parts(&path, b"ATGAAACCCGGG", vec![], true);
+        d.set_path(&path).unwrap();
+        let cds = Feature { kind: "CDS".into(), label: "f".into(), segments: vec![(0, 6)], strand: 1, source: None };
+        d.add_feature(cds.clone());
+        d.insert(12, b"TT");
+        d.undo();
+        d.set_locked(true);
+        assert!(d.dirty);
+        let (rev, history) = (d.revision, d.history.len());
+        d.insert(0, b"A");
+        d.delete(0, 3);
+        d.delete_across_origin(10, 2);
+        assert!(!d.apply_changes(vec![(0, 1, b"C".to_vec())], vec![]));
+        d.add_feature(cds.clone());
+        d.replace_feature(0, Feature { label: "g".into(), ..cds.clone() });
+        d.remove_feature(0);
+        d.set_origin(3);
+        assert!(!d.set_circular(false));
+        assert!(!d.undo() && !d.redo() && !d.revert_to(0));
+        assert_eq!((d.revision, d.history.len()), (rev, history));
+        assert_eq!(&d.seq[..], b"ATGAAACCCGGG");
+        assert_eq!((d.features.len(), d.features[0].label.as_str(), d.circular), (1, "f", true));
+
+        d.save().unwrap();
+        let mut d = Document::open(&path).unwrap();
+        assert!(d.locked);
+        d.insert(0, b"A");
+        assert_eq!(d.len(), 12);
+        d.set_locked(false);
+        d.insert(0, b"A");
+        assert_eq!(d.len(), 13);
+        // Undo goes past the unlocking, not back into it.
+        assert!(d.undo());
+        assert!(!d.locked);
+        d.save().unwrap();
+        assert!(!Document::open(&path).unwrap().locked);
     }
 }

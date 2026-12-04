@@ -1491,6 +1491,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-channel 2.5.0",
+ "flate2",
  "gb-io",
  "ghostty-vt",
  "gpui",
@@ -1500,6 +1501,7 @@ dependencies = [
  "roxmltree",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "toml 0.8.23",
  "ureq",
  "zbus",

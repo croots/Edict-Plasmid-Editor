@@ -263,9 +263,7 @@ pub fn segments(lock: &Lock, lo: usize, hi: usize, len: usize) -> Vec<(usize, us
 
 /// `n` bases from `a` in a sequence `len` long, split at the origin if they wrap.
 fn span_segments(a: usize, n: usize, len: usize) -> Vec<(usize, usize)> {
-    let mut segs = if a + n <= len { vec![(a, a + n)] } else { vec![(a, len), (0, a + n - len)] };
-    segs.sort_unstable();
-    segs
+    if a + n <= len { vec![(a, a + n)] } else { vec![(a, len), (0, a + n - len)] }
 }
 
 /// Grow a coding span (`n` bases from `a`) by the codon just past its end when that
@@ -464,7 +462,7 @@ mod tests {
     fn segments_map_through_the_origin() {
         // The region started at base 90 of 100 and wraps; query 5..=20 is 94..100 + 0..10.
         let lock = Lock { id: 1, start: 90, end: 20 };
-        assert_eq!(segments(&lock, 5, 20, 100), vec![(0, 10), (94, 100)]);
+        assert_eq!(segments(&lock, 5, 20, 100), vec![(94, 100), (0, 10)]);
         assert_eq!(segments(&Lock { id: 1, start: 10, end: 50 }, 1, 40, 100), vec![(10, 50)]);
     }
 
