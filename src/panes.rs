@@ -16,6 +16,7 @@ use gpui::{
 
 use crate::editor::{EditorEvent, SeqEditor};
 use crate::restriction::RestrictionView;
+use crate::primer_view::PrimerView;
 use crate::sequence_info::SequenceInfoView;
 use crate::sequencing::SequencingView;
 use crate::map::{DnaMap, MapMode};
@@ -81,6 +82,7 @@ enum PaneView {
     Terminal(Entity<TerminalView>),
     Info(Entity<SequenceInfoView>),
     Restriction(Entity<RestrictionView>),
+    Primers(Entity<PrimerView>),
     Sequencing(Entity<SequencingView>),
 }
 
@@ -181,6 +183,14 @@ impl Node {
         }
     }
 
+    fn primers_leaf(&self) -> Option<(usize, Entity<PrimerView>)> {
+        match self {
+            Node::Leaf { id, view: PaneView::Primers(v) } => Some((*id, v.clone())),
+            Node::Leaf { .. } => None,
+            Node::Split { a, b, .. } => a.primers_leaf().or_else(|| b.primers_leaf()),
+        }
+    }
+
     /// The pane holding the sequence editor.
     fn sequence_leaf(&self) -> usize {
         match self {
@@ -211,6 +221,8 @@ enum NewPane {
     Info,
     /// Restriction enzymes: cut sites and digests.
     Restriction,
+    /// The primer library and design tools.
+    Primers,
     /// Sequencing runs and their variants.
     Sequencing,
 }
@@ -245,6 +257,7 @@ impl PaneGroup {
         let subscription = cx.subscribe(&editor, |this, _, ev: &EditorEvent, cx| match ev {
             EditorEvent::OpenStructure(id) => this.open_structure(id, cx),
             EditorEvent::OpenSequencing => this.open_sequencing(cx),
+            EditorEvent::OpenPrimers(id) => this.open_primers(id.clone(), cx),
         });
         Self {
             editor,
@@ -290,6 +303,7 @@ impl PaneGroup {
             }
             NewPane::Info => PaneView::Info(cx.new(|cx| SequenceInfoView::new(editor, cx))),
             NewPane::Restriction => PaneView::Restriction(cx.new(|cx| RestrictionView::new(editor, cx))),
+            NewPane::Primers => PaneView::Primers(cx.new(|cx| PrimerView::new(editor, cx))),
             NewPane::Sequencing => PaneView::Sequencing(cx.new(|cx| SequencingView::new(editor, cx))),
         };
         let (leaf_id, split_id) = (self.next_id, self.next_id + 1);
@@ -330,6 +344,23 @@ impl PaneGroup {
         }
         let sequence = self.root.sequence_leaf();
         self.split(sequence, Axis::Column, NewPane::Sequencing, cx);
+    }
+
+    /// Show the Primers pane (existing or new), selecting primer `id` if given.
+    fn open_primers(&mut self, id: Option<String>, cx: &mut Context<Self>) {
+        if let Some((leaf, view)) = self.root.primers_leaf() {
+            self.active = leaf;
+            if let Some(id) = id {
+                view.update(cx, |v, cx| v.show(&id, cx));
+            }
+            cx.notify();
+            return;
+        }
+        let sequence = self.root.sequence_leaf();
+        self.split(sequence, Axis::Row, NewPane::Primers, cx);
+        if let (Some(id), Some((_, view))) = (id, self.root.primers_leaf()) {
+            view.update(cx, |v, cx| v.show(&id, cx));
+        }
     }
 
     fn toggle_split_menu(&mut self, leaf: usize, axis: Axis, position: Point<Pixels>, cx: &mut Context<Self>) {
@@ -377,6 +408,7 @@ impl PaneGroup {
             }))
             .child(item(("split-map", 0), "Map".into(), NewPane::Map))
             .child(item(("split-restriction", 0), "Restriction Enzymes".into(), NewPane::Restriction))
+            .child(item(("split-primers", 0), "Primers".into(), NewPane::Primers))
             .child(item(("split-sequencing", 0), "Sequencing".into(), NewPane::Sequencing))
             .child(item(("split-terminal", 0), "Terminal".into(), NewPane::Terminal))
             .child(item(("split-info", 0), "Sequence Info".into(), NewPane::Info))
@@ -614,6 +646,7 @@ impl PaneGroup {
             },
             PaneView::Info(_) => "SEQUENCE INFO".into(),
             PaneView::Restriction(_) => "RESTRICTION".into(),
+            PaneView::Primers(_) => "PRIMERS".into(),
             PaneView::Sequencing(_) => "SEQUENCING".into(),
         };
         let mut header = div()
@@ -704,6 +737,7 @@ impl PaneGroup {
             PaneView::Terminal(t) => t.clone().into_any_element(),
             PaneView::Info(i) => i.clone().into_any_element(),
             PaneView::Restriction(r) => r.clone().into_any_element(),
+            PaneView::Primers(p) => p.clone().into_any_element(),
             PaneView::Sequencing(s) => s.clone().into_any_element(),
         };
 
@@ -771,6 +805,7 @@ impl Render for PaneGroup {
                 Some(PaneView::Terminal(_)) => "TERMINAL",
                 Some(PaneView::Info(_)) => "SEQUENCE INFO",
                 Some(PaneView::Restriction(_)) => "RESTRICTION",
+                Some(PaneView::Primers(_)) => "PRIMERS",
                 Some(PaneView::Sequencing(_)) => "SEQUENCING",
                 _ => "MAP",
             };

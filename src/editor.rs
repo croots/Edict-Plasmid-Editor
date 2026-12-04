@@ -22,6 +22,7 @@ use crate::find;
 use crate::layout::{self, Layout};
 use crate::map_layout;
 use crate::model::{self, Document, Feature, Format};
+use crate::primers;
 use crate::edna::{self, ChainLinking};
 use crate::genetic_code;
 use crate::locks::Lock;
@@ -141,6 +142,8 @@ pub enum EditorEvent {
     OpenStructure(String),
     /// Show the Sequencing pane (a run was just added).
     OpenSequencing,
+    /// Show the Primers pane, selecting the primer with this id if given.
+    OpenPrimers(Option<String>),
 }
 
 impl gpui::EventEmitter<EditorEvent> for SeqEditor {}
@@ -250,6 +253,8 @@ struct RowCtx {
     cut_rows: Rc<CutRows>,
     marks: Rc<Vec<crate::sequencing::Mark>>,
     found: Option<Rc<find::Results>>,
+    /// Attached primers, by their index in `features`, for the primer-glyph overlay.
+    attached: Rc<Vec<primers::Attached>>,
 }
 
 impl SeqEditor {
@@ -678,6 +683,90 @@ impl SeqEditor {
         });
     }
 
+    /// Attach a primer by adding its `primer_bind` feature (one undo step) and
+    /// selecting the footprint. No-op when the document is read-only.
+    pub fn attach_primer(&mut self, feature: Feature, cx: &mut Context<Self>) {
+        if self.read_only() {
+            return cx.notify();
+        }
+        self.doc.add_feature(feature.clone());
+        if let Some(&(s, e)) = feature.segments.first() {
+            self.click(Some((&feature, s, e)), s, false);
+        }
+        self.message = Some(format!("Attached primer {}", feature.label).into());
+        cx.notify();
+    }
+
+    /// Remove feature `ix` (one undo step). No-op when read-only.
+    pub fn remove_feature_at(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if self.read_only() {
+            return cx.notify();
+        }
+        if let Some(f) = self.doc.features.get(ix) {
+            self.message = Some(format!("Detached {}", f.label).into());
+        }
+        self.doc.remove_feature(ix);
+        let at = self.selection().start.min(self.doc.len());
+        self.set_cursor(at, false);
+        cx.notify();
+    }
+
+    /// Register a new primer in the library and return it with its binding so the
+    /// caller can attach a `primer_bind` feature and open the Primers pane on it.
+    fn register_primer(&mut self, binding: String, cx: &mut Context<Self>) -> primers::Primer {
+        let lib = primers::library(cx);
+        let name = lib.read(cx).unique_name("primer");
+        let primer = primers::Primer { id: primers::new_id(), name, tail: String::new(), binding: primers::clean_bases(&binding), notes: String::new() };
+        lib.update(cx, |l, cx| l.add(primer.clone(), cx));
+        primer
+    }
+
+    /// Make a primer whose binding region is the current selection (as the top
+    /// strand for a forward primer, its reverse complement for a reverse one),
+    /// attach it, and open the Primers pane on it.
+    pub fn primer_from_selection(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.read_only() {
+            return cx.notify();
+        }
+        let sel = self.selection();
+        let bases = sel.bases(&self.doc.seq);
+        if bases.is_empty() {
+            return cx.notify();
+        }
+        let binding = if forward { bases.clone() } else { model::reverse_complement(&bases) };
+        let primer = self.register_primer(String::from_utf8_lossy(&binding).into_owned(), cx);
+        let id = primer.id.clone();
+        let b = primers::Binding { start: sel.start, forward, mismatches: Vec::new() };
+        let feature = primers::feature(&primer, &b, self.doc.len());
+        self.attach_primer(feature, cx);
+        cx.emit(EditorEvent::OpenPrimers(Some(id)));
+    }
+
+    /// Design a primer whose 5' end sits at the cursor, growing to reach ~60 °C,
+    /// reading rightward (forward) or leftward (reverse); attach and open the pane.
+    pub fn design_primer(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.read_only() {
+            return cx.notify();
+        }
+        let n = self.doc.len();
+        let cursor = self.head.min(n);
+        let primer_cfg = crate::settings::shared().primer;
+        let cond = primers::Conditions::from_settings(&primer_cfg);
+        let target = primers::polymerase_from_settings(&primer_cfg).target_tm();
+        let Some(binding) = primers::design_binding(&self.doc.seq, self.doc.circular, cursor, forward, target, &cond, 18, 30) else {
+            self.message = Some("Not enough sequence to design a primer here".into());
+            return cx.notify();
+        };
+        let len = binding.len();
+        let start = if forward { cursor } else { (cursor + n - len % n.max(1)) % n.max(1) };
+        let primer = self.register_primer(binding, cx);
+        let id = primer.id.clone();
+        let b = primers::Binding { start, forward, mismatches: Vec::new() };
+        let feature = primers::feature(&primer, &b, n);
+        self.attach_primer(feature, cx);
+        cx.emit(EditorEvent::OpenPrimers(Some(id)));
+    }
+
     /// Open the Create Feature dialog filled in from elsewhere (a BLAST match).
     #[allow(clippy::too_many_arguments)]
     pub fn create_feature_from(
@@ -951,6 +1040,13 @@ impl SeqEditor {
         let locked = self.doc.locked;
         let mut items: Vec<AnyElement> = Vec::new();
         if menu.feature.is_some() {
+            let is_primer = menu.feature.and_then(|fi| self.doc.features.get(fi)).is_some_and(|f| f.kind == primers::KIND);
+            if is_primer {
+                items.push(command("menu-edit-primer", "Edit Primer…", "In the Primers pane", true, |this, m, _, cx| {
+                    let id = m.feature.and_then(|fi| this.doc.features.get(fi)).and_then(primers::primer_id);
+                    cx.emit(EditorEvent::OpenPrimers(id));
+                }));
+            }
             items.push(command("menu-edit-feature", "Edit Feature…", "", !locked, |this, m, window, cx| {
                 if let Some(ix) = m.feature {
                     this.edit_feature(ix, window, cx);
@@ -999,6 +1095,12 @@ impl SeqEditor {
                 command("menu-create-feature", "Create Feature…", "", !locked, |this, _, window, cx| {
                     this.create_feature(window, cx)
                 }),
+                command("menu-primer-fwd", "New Forward Primer", "Binds this strand", !locked, |this, _, _, cx| {
+                    this.primer_from_selection(true, cx)
+                }),
+                command("menu-primer-rev", "New Reverse Primer", "Binds the complement", !locked, |this, _, _, cx| {
+                    this.primer_from_selection(false, cx)
+                }),
                 command("menu-blast", "BLAST…", "Search NCBI", true, |this, _, _, cx| this.blast(cx)),
             ]
         } else {
@@ -1013,6 +1115,12 @@ impl SeqEditor {
                     circular && movable,
                     |this, _, _, _| this.reindex(),
                 ),
+                command("menu-design-fwd", "Design Forward Primer", "→ to target Tm", !locked, |this, _, _, cx| {
+                    this.design_primer(true, cx)
+                }),
+                command("menu-design-rev", "Design Reverse Primer", "← to target Tm", !locked, |this, _, _, cx| {
+                    this.design_primer(false, cx)
+                }),
             ]
         });
 
@@ -1838,6 +1946,7 @@ impl Render for SeqEditor {
             cut_rows: cut_rows.clone(),
             marks: self.variant_marks(),
             found: self.find_results(cx).filter(|_| self.find_open()),
+            attached: Rc::new(primers::attached(&self.doc.seq, self.doc.circular, &self.doc.features)),
         };
 
         let me: Entity<Self> = cx.entity();
@@ -2109,6 +2218,69 @@ fn paint_row(ctx: &RowCtx, row: usize, bounds: Bounds<Pixels>, hitbox: Hitbox, w
         let x0 = col(p.start);
         let x1 = col(p.end);
         let y = oy + m.lanes_top + p.lane as f32 * m.lane_h;
+
+        // Primers draw as a thin binding line with an angled 5' tail and a 3'
+        // arrowhead, mismatches ticked in the error colour: `\________>`.
+        if f.kind == primers::KIND {
+            let att = ctx.attached.iter().find(|a| a.feature == p.feature);
+            let color = theme::feature(&f.kind);
+            let forward = f.strand >= 0;
+            let mid = y + bar_h / 2.0;
+            let fmin = f.segments.iter().map(|&(s, _)| s).min().unwrap_or(p.start);
+            let fmax = f.segments.iter().map(|&(_, e)| e).max().unwrap_or(p.end);
+            // The flat binding region.
+            let mut line = PathBuilder::stroke(px(1.5));
+            line.move_to(point(px(x0), px(mid)));
+            line.line_to(point(px(x1), px(mid)));
+            if let Ok(path) = line.build() {
+                window.paint_path(path, color);
+            }
+            // 3' arrowhead on the piece holding the feature's 3' end.
+            if p.head {
+                let (ax, dir) = if forward { (x1, -1.0) } else { (x0, 1.0) };
+                let ah = (bar_h * 0.35).min(5.0);
+                let mut a = PathBuilder::stroke(px(1.5));
+                a.move_to(point(px(ax + dir * ah), px(mid - ah)));
+                a.line_to(point(px(ax), px(mid)));
+                a.line_to(point(px(ax + dir * ah), px(mid + ah)));
+                if let Ok(path) = a.build() {
+                    window.paint_path(path, color);
+                }
+            }
+            // 5' tail, angled up off the binding line, on the opposite extreme.
+            let tail_here = if forward { p.start == fmin } else { p.end == fmax };
+            let has_tail = att.is_some_and(|a| !a.tail.is_empty());
+            if tail_here && has_tail {
+                let (bx, dir) = if forward { (x0, -1.0) } else { (x1, 1.0) };
+                let tw = (m.char_w * 1.5).min(12.0);
+                let mut t = PathBuilder::stroke(px(1.5));
+                t.move_to(point(px(bx), px(mid)));
+                t.line_to(point(px(bx + dir * tw), px(mid - bar_h * 0.85)));
+                if let Ok(path) = t.build() {
+                    window.paint_path(path, color);
+                }
+            }
+            // Mismatched bases: a tick in the error colour at each column.
+            if let Some(a) = att {
+                for &(pos, _) in &a.mismatches {
+                    if pos >= p.start && pos < p.end {
+                        let mx = col(pos) + m.char_w / 2.0;
+                        window.paint_quad(fill(rect(mx - 1.0, mid - bar_h * 0.4, 2.0, bar_h * 0.8), theme::error()));
+                    }
+                }
+            }
+            // The primer's name beside its 5' end, when the piece is wide enough.
+            if tail_here && x1 - x0 > 16.0 {
+                let mask = ContentMask { bounds: rect(x0 + 2.0, y, x1 - x0 - 2.0, bar_h) };
+                let label = f.label.clone();
+                let size = (bar_h * 0.7).max(8.0);
+                window.with_content_mask(Some(mask), |window| {
+                    paint_text(label, x0 + 2.0, y, size, bar_h, color, window, cx);
+                });
+            }
+            continue;
+        }
+
         let color = theme::feature(&f.kind);
         let arrow = if p.head { (bar_h * 0.6).min((x1 - x0) * 0.5) } else { 0.0 };
         let mut b = PathBuilder::fill();
