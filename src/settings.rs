@@ -21,6 +21,9 @@ pub struct Settings {
     pub email: Option<String>,
     /// The BLAST dialog's last options, saved as `blast.<key> = value` lines.
     pub blast: BTreeMap<String, String>,
+    /// Primer reaction conditions for melting temperatures, saved as
+    /// `primer.<key> = value` lines (see `primers::Conditions`).
+    pub primer: BTreeMap<String, String>,
     /// The Restriction pane's Favorites list, by enzyme name; None until first changed
     /// (the pane then offers a starter set).
     pub favorite_enzymes: Option<Vec<String>>,
@@ -31,7 +34,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { theme: DEFAULT_THEME_ID.into(), custom_theme_paths: Vec::new(), author: None, email: None, blast: BTreeMap::new(), favorite_enzymes: None, plugins: BTreeMap::new() }
+        Self { theme: DEFAULT_THEME_ID.into(), custom_theme_paths: Vec::new(), author: None, email: None, blast: BTreeMap::new(), primer: BTreeMap::new(), favorite_enzymes: None, plugins: BTreeMap::new() }
     }
 }
 
@@ -68,6 +71,9 @@ impl Settings {
                 k if k.starts_with("blast.") && k.len() > "blast.".len() => {
                     s.blast.insert(k["blast.".len()..].to_string(), value.to_string());
                 }
+                k if k.starts_with("primer.") && k.len() > "primer.".len() => {
+                    s.primer.insert(k["primer.".len()..].to_string(), value.to_string());
+                }
                 k if k.starts_with("plugin.") => {
                     if let Some((id, key)) = k["plugin.".len()..].split_once('.').filter(|(i, k)| !i.is_empty() && !k.is_empty()) {
                         s.plugins.entry(id.to_string()).or_default().insert(key.to_string(), value.to_string());
@@ -96,6 +102,9 @@ impl Settings {
         }
         for (k, v) in &self.blast {
             out.push_str(&format!("blast.{k} = {}\n", v.replace('\n', " ")));
+        }
+        for (k, v) in &self.primer {
+            out.push_str(&format!("primer.{k} = {}\n", v.replace('\n', " ")));
         }
         for (id, values) in &self.plugins {
             for (k, v) in values {
@@ -161,6 +170,7 @@ mod tests {
             author: Some("Ada Lovelace".into()),
             email: Some("ada@example.org".into()),
             blast: [("program".to_string(), "blastx".to_string()), ("organism".to_string(), "Homo sapiens (taxid:9606)".to_string())].into(),
+            primer: [("monovalent_mm".to_string(), "50".to_string()), ("oligo_nm".to_string(), "250".to_string())].into(),
             favorite_enzymes: Some(vec!["EcoRI".into(), "BsaI".into()]),
             plugins: [(
                 "esmfold2".to_string(),
