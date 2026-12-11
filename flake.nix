@@ -53,6 +53,9 @@
         # pLannotate, its search tools and databases, for the pLannotate plugin.
         # See nix/plannotate.nix.
         plannotate = import ./nix/plannotate.nix { inherit pkgs; };
+        # TerminatorNet, its model, and the Python it needs, for the TerminatorNet
+        # plugin. See nix/terminatornet.nix.
+        terminatornet = import ./nix/terminatornet.nix { inherit pkgs; };
       in {
         # `nix run .#esmfold2 -- -s MQIFVKTLTG... -o ubq.cif`
         packages.esmfold2 = esmfold2.predict;
@@ -66,6 +69,11 @@
         packages.plannotate = plannotate.plannotate;
         # The Python the pLannotate plugin runs in (`nix shell .#plannotate-env -c python`).
         packages.plannotate-env = plannotate.env;
+
+        # `nix run .#terminatornet -- -f genome.fa -s`
+        packages.terminatornet = terminatornet.terminatornet;
+        # The Python the TerminatorNet plugin runs in (`nix shell .#terminatornet-env -c python`).
+        packages.terminatornet-env = terminatornet.env;
 
         # `nix develop .#esmfold2`: Python with `esm` importable, plus the CLI.
         devShells.esmfold2 = pkgs.mkShell {

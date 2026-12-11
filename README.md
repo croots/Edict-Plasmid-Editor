@@ -19,10 +19,11 @@ Edict is still in development. The aim is to make a first-class structure viewer
 
 ## Plugins
 
-Edict installs no plugins by default. [`plugins/`](plugins/README.md) has the guide to writing your own and two examples to start from:
+Edict installs no plugins by default. [`plugins/`](plugins/README.md) has the guide to writing your own and three examples to start from:
 
 - **[ESMFold2](plugins/esmfold2/plugin.py)** predicts a protein's 3D structure from a CDS and attaches it to the feature, colored by confidence ([setup](docs/esmfold2.md)).
 - **[pLannotate](plugins/plannotate/plugin.py)** automatically annotates the common parts of engineered DNA: promoters, resistance genes, origins, tags and fluorescent proteins ([setup](docs/plannotate.md)).
+- **[TerminatorNet](plugins/terminatornet/plugin.py)** finds intrinsic transcription terminators in bacterial DNA on both strands ([setup](docs/terminatornet.md)).
 
 To install one, copy or symlink its folder into `~/.config/edict/plugins/`, then click **Settings → Plugins → Rescan**. [docs/plugins.md](docs/plugins.md) covers how to write one.
 
@@ -39,7 +40,7 @@ cargo run --release -- samples  # explorer root; optional second arg opens a fil
 |---|---|
 | `src/` | The app. [docs/features.md](docs/features.md#source-layout) describes each module. |
 | `plugins/` | The example plugins and `edict.py`, the helper module every plugin run gets. |
-| `docs/` | [Feature reference](docs/features.md), [plugin guide](docs/plugins.md), [ESMFold2 setup](docs/esmfold2.md), [pLannotate setup](docs/plannotate.md) and [the `.edna` format](docs/edna-format.md). |
+| `docs/` | [Feature reference](docs/features.md), [plugin guide](docs/plugins.md), [ESMFold2 setup](docs/esmfold2.md), [pLannotate setup](docs/plannotate.md), [TerminatorNet setup](docs/terminatornet.md) and [the `.edna` format](docs/edna-format.md). |
 | `nix/` | Nix builds of the plugins' Python environments. |
 | `samples/` | Example sequences to try. |
 | `themes/` | The bundled base16 schemes. |

@@ -9,6 +9,8 @@
   repository, and the nix build it runs in.
 - [pLannotate](plannotate.md): installing and using the annotation plugin kept in
   this repository, its environments, the nix build, and license notes.
+- [TerminatorNet](terminatornet.md): installing and using the terminator-finding
+  plugin kept in this repository, how it runs TerminatorNet, and the nix build.
 - [The `.edna` format](edna-format.md): Edict's native file format.
 
 The [README](../README.md) at the root has the overview and how to build and run the app.
