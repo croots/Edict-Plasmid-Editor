@@ -89,6 +89,16 @@ impl TextInput {
         cx.notify();
     }
 
+    /// Focus the field with `range` (byte offsets, clamped) selected: a rename picks
+    /// the name and leaves the extension.
+    pub fn focus_selecting(&mut self, range: Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus);
+        let clamp = |ix: usize| if self.text.is_char_boundary(ix.min(self.text.len())) { ix.min(self.text.len()) } else { self.text.len() };
+        self.anchor = clamp(range.start);
+        self.head = clamp(range.end);
+        cx.notify();
+    }
+
     fn selection(&self) -> Range<usize> {
         self.anchor.min(self.head)..self.anchor.max(self.head)
     }

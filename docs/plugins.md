@@ -11,10 +11,11 @@ The app handles the menu, the settings form, the terminal, cancelling, locking t
 bases, and adding the result to the document. The plugin only computes.
 
 Plugins are standalone. Edict ships with none installed. Each user decides which ones to
-add by putting their folders in the plugins folder. This repository keeps two real
+add by putting their folders in the plugins folder. This repository keeps three real
 plugins, as references and for people who want them:
-[`plugins/esmfold2`](../plugins/esmfold2/plugin.py) (on a feature) and
-[`plugins/plannotate`](../plugins/plannotate/plugin.py) (on a region).
+[`plugins/esmfold2`](../plugins/esmfold2/plugin.py) (on a feature),
+[`plugins/plannotate`](../plugins/plannotate/plugin.py) and
+[`plugins/terminatornet`](../plugins/terminatornet/plugin.py) (on a region).
 
 - [Quick start](#quick-start)
 - [Where plugins live](#where-plugins-live)

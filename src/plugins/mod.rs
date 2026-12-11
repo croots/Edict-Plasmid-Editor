@@ -154,6 +154,14 @@ mod tests {
     }
 
     #[test]
+    fn the_terminatornet_plugin_has_a_valid_manifest() {
+        let m = manifest::parse(include_str!("../../plugins/terminatornet/plugin.py")).unwrap_or_else(|e| panic!("{e:#}"));
+        assert_eq!(m.id, "terminatornet");
+        assert!(m.actions.iter().all(|a| a.on_region() && a.output == "features"));
+        assert_eq!(m.citations[0].doi.as_deref(), Some("10.1093/bioinformatics/btag116"));
+    }
+
+    #[test]
     fn scans_a_plugins_folder() {
         let dir = std::env::temp_dir().join(format!("edict-plugins-scan-{}", std::process::id()));
         std::fs::remove_dir_all(&dir).ok();

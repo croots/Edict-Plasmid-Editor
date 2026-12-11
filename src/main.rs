@@ -6,6 +6,7 @@ mod enzyme_data;
 mod enzymes;
 mod restriction;
 mod feature_dialog;
+mod files;
 mod find;
 mod genetic_code;
 mod history;
