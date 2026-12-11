@@ -44,6 +44,15 @@ pub const GROUPS: &[Group] = &[
         ],
     },
     Group {
+        title: "EXPLORER",
+        hotkeys: &[
+            hk("F2", "F2", "Rename the selected file or folder"),
+            hk("⌘⌫", "Delete", "Delete the selected file or folder"),
+            hk("Right-click", "Right-click", "New file or folder, rename, duplicate, delete, copy path"),
+            hk("Drag", "Drag", "Move onto a folder, or onto the editor to open"),
+        ],
+    },
+    Group {
         title: "PANES",
         hotkeys: &[
             hk("⌘\\", "Ctrl+\\", "Split right with a map"),

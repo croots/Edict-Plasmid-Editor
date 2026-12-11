@@ -4,7 +4,7 @@ A reference to what Edict does today and how the source is laid out. The [README
 
 ## Features
 
-- **Explorer** (left): a folder tree showing native `.edna`, GenBank (`.gb .gbk .genbank .gbff .ape`), FASTA and SnapGene `.dna` files. Click to open. Files are recognised by content first (zip, SnapGene header, `>`), then by extension.
+- **Explorer** (left): a folder tree showing native `.edna`, GenBank (`.gb .gbk .genbank .gbff .ape`), FASTA and SnapGene `.dna` files. Click to open. Right-click an entry for Open, New File…, New Folder…, Rename… (F2), Duplicate, Move to Trash (Delete; on macOS and Windows, Delete… removes it for good after asking), Open as Root Folder, Copy Path, Copy Relative Path and Reveal in File Manager; right-click the empty space below for the same on the root folder plus Collapse All. New names are typed in place: Enter confirms, Escape cancels, clicking away confirms. A new file with no sequence extension becomes `.edna`; a rename that drops the extension keeps the old one. Drag an entry onto a folder (or the empty space, for the root) to move it, or onto the editor to open it. Open tabs follow a renamed or moved file; deleting closes clean tabs and leaves ones with unsaved changes open. Files are recognised by content first (zip, SnapGene header, `>`), then by extension.
 - **Tabs** (top): one per open file. A `●` marks unsaved changes. Close with `×` or a middle-click.
 - **Sequence map**: double-stranded wrapped rows, a ruler (ticks every 10, labels every 50) and feature lanes packed per row, with strand arrows. The rows are a virtualized `gpui::list` with variable heights, so the 48 kb lambda genome scrolls smoothly.
 - **Editing**: click or drag to select, Shift+click to extend, and click a feature bar to select it. Type `A C G T N…` (any IUPAC code, either case: lower case is kept, as is mixed case in files) to insert or replace, and use Backspace/Delete to remove. Features shift and resize with edits.
@@ -92,10 +92,11 @@ A reference to what Edict does today and how the source is laid out. The [README
 | `src/sbol.rs` | SBOL Visual glyphs: GenBank feature key → glyph, and each glyph's outline in a local box. Unit-tested. |
 | `src/map_layout.rs` | Pure placement of glyphs along a backbone, with lanes that wrap the origin on circular maps. Unit-tested. |
 | `src/map.rs` | GPUI map view: linear/circular projection, painting, labels, click and drag; `preview`, the same map drawn from a list of features (a plugin's result card uses it). |
-| `src/workspace.rs` | Explorer tree, tab strip, active editor, hamburger menu, settings panel. |
+| `src/workspace.rs` | Explorer tree (its menus, inline naming and drag-to-move in `workspace/explorer.rs`), tab strip, active editor, hamburger menu, settings panel. |
 | `src/terminal.rs` | Terminal pane: pty and reader thread, libghostty-vt render state painted as a cell grid, key encoding, scrollback. Unit-tested. |
 | `src/sequence_info.rs` | Sequence Info pane: the topology and lock toggles, above the history list. |
 | `src/history.rs` | History list: the change log grouped by save, each save's net effect (found by replaying the log backwards), finding where an old change is in the current sequence, and the right-click reverts. Unit-tested. |
+| `src/files.rs` | The explorer's file operations: rename, move (copying across disks), duplicate, new folder, and the freedesktop.org trash on Linux. Unit-tested. |
 | `src/notify.rs` | Desktop notifications (D-Bus on Linux, `osascript` on macOS) for tasks that finish while the window is in the background. |
 | `src/tasks.rs` | Background tasks, shared by built-in features and plugins: a runner on its own thread, per-service limits (one at a time for NCBI) with a FIFO queue, a log, cancelling, region locks and which task is in front. Unit-tested. |
 | `src/locks.rs` | Locked regions: how edits move them, which edits they refuse, and rotation on reindex. Unit-tested. |

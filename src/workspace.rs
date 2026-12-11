@@ -9,6 +9,8 @@ use gpui::{
     PathPromptOptions, PromptLevel, ScrollStrategy, SharedString, UniformListScrollHandle, Window,
 };
 
+mod explorer;
+
 use crate::about::{self, AboutPanel};
 use crate::editor::SeqEditor;
 use crate::hotkeys;
@@ -68,6 +70,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("secondary-shift-w", panes::ClosePane, None),
         KeyBinding::new("f11", ToggleFullScreen, None),
     ]);
+    explorer::bind_keys(cx);
     if cfg!(target_os = "macos") {
         cx.bind_keys([KeyBinding::new("ctrl-cmd-f", ToggleFullScreen, None)]);
     }
@@ -103,6 +106,8 @@ struct TreeEntry {
     path: PathBuf,
     depth: usize,
     is_dir: bool,
+    /// The row naming a new file or folder; `path` is the folder it goes in.
+    pending: bool,
 }
 
 /// The pages of the Settings panel.
@@ -125,6 +130,12 @@ enum ThemeFilter {
 pub struct Workspace {
     root: PathBuf,
     expanded: HashSet<PathBuf>,
+    /// The explorer's own focus, for F2 and Delete on the selected entry.
+    tree_focus: FocusHandle,
+    /// The entry last clicked in the explorer.
+    selected: Option<PathBuf>,
+    tree_menu: Option<explorer::TreeMenu>,
+    tree_edit: Option<explorer::TreeEdit>,
     tabs: Vec<Tab>,
     active: Option<usize>,
     focus: FocusHandle,
@@ -221,6 +232,10 @@ impl Workspace {
         let mut ws = Self {
             root,
             expanded,
+            tree_focus: cx.focus_handle(),
+            selected: None,
+            tree_menu: None,
+            tree_edit: None,
             tabs: Vec::new(),
             active: None,
             focus,
@@ -255,6 +270,7 @@ impl Workspace {
     /// directories-first, children listed only under expanded directories.
     fn visible_entries(&self) -> Vec<TreeEntry> {
         let mut out = Vec::new();
+        self.push_pending(&self.root, 0, &mut out);
         self.walk(&self.root, 0, &mut out);
         out
     }
@@ -272,9 +288,19 @@ impl Workspace {
         entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.file_name().cmp(&b.1.file_name())));
         for (is_dir, path) in entries {
             let expanded = is_dir && self.expanded.contains(&path);
-            out.push(TreeEntry { path: path.clone(), depth, is_dir });
+            out.push(TreeEntry { path: path.clone(), depth, is_dir, pending: false });
             if expanded {
+                self.push_pending(&path, depth + 1, out);
                 self.walk(&path, depth + 1, out);
+            }
+        }
+    }
+
+    /// The row for naming a new entry, first in its folder.
+    fn push_pending(&self, dir: &Path, depth: usize, out: &mut Vec<TreeEntry>) {
+        if let Some((d, is_dir)) = self.pending_new_in() {
+            if d == dir {
+                out.push(TreeEntry { path: dir.to_path_buf(), depth, is_dir, pending: true });
             }
         }
     }
@@ -389,6 +415,9 @@ impl Workspace {
         let dir = dir.canonicalize().unwrap_or(dir);
         self.expanded.clear();
         self.expanded.insert(dir.clone());
+        self.selected = None;
+        self.tree_menu = None;
+        self.tree_edit = None;
         self.root = dir;
         self.update_title(window);
         cx.notify();
@@ -625,6 +654,14 @@ impl Workspace {
             }
             return;
         }
+        if self.tree_edit.is_some() {
+            return self.cancel_edit(window, cx);
+        }
+        if self.tree_menu.take().is_some() {
+            window.focus(&self.tree_focus);
+            cx.notify();
+            return;
+        }
         if self.menu_open || self.settings_open || self.about.is_some() {
             self.menu_open = false;
             self.settings_open = false;
@@ -800,50 +837,25 @@ impl Workspace {
                             .child(format!("EXPLORER · {}", root_name.to_uppercase())),
                     ),
             )
-            .child(
+            .child(self.tree_area(
                 uniform_list(
                     "file-tree",
                     count,
-                    cx.processor(move |_this, range: std::ops::Range<usize>, _window, cx| {
+                    cx.processor(move |this, range: std::ops::Range<usize>, window, cx| {
+                        let focused = this.tree_focus.contains_focused(window, cx);
                         range
                             .map(|ix| {
                                 let e = &entries[ix];
-                                let name = e.path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                                let icon = if e.is_dir { if expanded.contains(&e.path) { "▾" } else { "▸" } } else { "≋" };
-                                let is_active = active_path.as_deref() == Some(e.path.as_path());
-                                let path = e.path.clone();
-                                let is_dir = e.is_dir;
-                                div()
-                                    .id(ix)
-                                    .flex()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap_1()
-                                    .h(px(24.0))
-                                    .pl(px(10.0 + e.depth as f32 * 14.0))
-                                    .pr_2()
-                                    .text_sm()
-                                    .cursor_pointer()
-                                    .when(is_active, |d| d.bg(theme::active()).text_color(theme::accent()))
-                                    .hover(|s| s.bg(theme::hover()))
-                                    .child(div().w(px(14.0)).text_color(theme::muted_text()).child(icon))
-                                    .child(div().overflow_hidden().whitespace_nowrap().child(name))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        if is_dir {
-                                            if !this.expanded.remove(&path) {
-                                                this.expanded.insert(path.clone());
-                                            }
-                                            cx.notify();
-                                        } else {
-                                            this.open(&path, window, cx);
-                                        }
-                                    }))
+                                let is_active = !e.pending && active_path.as_deref() == Some(e.path.as_path());
+                                this.tree_row(ix, e, is_active, expanded.contains(&e.path), focused, cx)
                             })
                             .collect()
                     }),
                 )
                 .flex_1(),
-            )
+                cx,
+            ))
+            .children(self.render_tree_menu(cx))
             .children(self.task_list(cx))
     }
 
@@ -1665,7 +1677,13 @@ impl Render for Workspace {
                     .min_w_0()
                     .h_full()
                     .child(self.tab_strip(cx))
-                    .child(div().flex_1().min_h_0().child(body)),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .on_drop(cx.listener(|ws, d: &explorer::DraggedEntry, window, cx| ws.drop_on_editor(d, window, cx)))
+                            .child(body),
+                    ),
             )
             .when_some(self.notice.clone(), |d, notice| {
                 d.child(
