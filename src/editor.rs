@@ -2225,7 +2225,10 @@ fn paint_row(ctx: &RowCtx, row: usize, bounds: Bounds<Pixels>, hitbox: Hitbox, w
             let att = ctx.attached.iter().find(|a| a.feature == p.feature);
             let color = theme::feature(&f.kind);
             let forward = f.strand >= 0;
-            let mid = y + bar_h / 2.0;
+            // The line hugs the lane edge facing its strand (bottom for forward,
+            // top for reverse), leaving the rest of the lane for the name.
+            let inset = 2.0;
+            let mid = if forward { y + bar_h - inset } else { y + inset };
             let fmin = f.segments.iter().map(|&(s, _)| s).min().unwrap_or(p.start);
             let fmax = f.segments.iter().map(|&(_, e)| e).max().unwrap_or(p.end);
             // The flat binding region.
@@ -2247,7 +2250,8 @@ fn paint_row(ctx: &RowCtx, row: usize, bounds: Bounds<Pixels>, hitbox: Hitbox, w
                     window.paint_path(path, color);
                 }
             }
-            // 5' tail, angled up off the binding line, on the opposite extreme.
+            // 5' tail, angled off the binding line (up for forward, down for
+            // reverse), on the opposite extreme.
             let tail_here = if forward { p.start == fmin } else { p.end == fmax };
             let has_tail = att.is_some_and(|a| !a.tail.is_empty());
             if tail_here && has_tail {
@@ -2255,7 +2259,8 @@ fn paint_row(ctx: &RowCtx, row: usize, bounds: Bounds<Pixels>, hitbox: Hitbox, w
                 let tw = (m.char_w * 1.5).min(12.0);
                 let mut t = PathBuilder::stroke(px(1.5));
                 t.move_to(point(px(bx), px(mid)));
-                t.line_to(point(px(bx + dir * tw), px(mid - bar_h * 0.85)));
+                let rise = if forward { -1.0 } else { 1.0 } * (bar_h - inset) * 0.85;
+                t.line_to(point(px(bx + dir * tw), px(mid + rise)));
                 if let Ok(path) = t.build() {
                     window.paint_path(path, color);
                 }
@@ -2265,17 +2270,21 @@ fn paint_row(ctx: &RowCtx, row: usize, bounds: Bounds<Pixels>, hitbox: Hitbox, w
                 for &(pos, _) in &a.mismatches {
                     if pos >= p.start && pos < p.end {
                         let mx = col(pos) + m.char_w / 2.0;
-                        window.paint_quad(fill(rect(mx - 1.0, mid - bar_h * 0.4, 2.0, bar_h * 0.8), theme::error()));
+                        let th = (bar_h * 0.25).min(4.0);
+                        window.paint_quad(fill(rect(mx - 1.0, mid - th, 2.0, 2.0 * th), theme::error()));
                     }
                 }
             }
-            // The primer's name beside its 5' end, when the piece is wide enough.
+            // The primer's name beside its 5' end, above a forward primer's line
+            // and below a reverse one's, when the piece is wide enough.
             if tail_here && x1 - x0 > 16.0 {
-                let mask = ContentMask { bounds: rect(x0 + 2.0, y, x1 - x0 - 2.0, bar_h) };
+                let text_h = bar_h - 2.0 * inset;
+                let ty = if forward { y } else { y + 2.0 * inset };
+                let mask = ContentMask { bounds: rect(x0 + 2.0, ty, x1 - x0 - 2.0, text_h) };
                 let label = f.label.clone();
-                let size = (bar_h * 0.7).max(8.0);
+                let size = (text_h * 0.85).max(8.0);
                 window.with_content_mask(Some(mask), |window| {
-                    paint_text(label, x0 + 2.0, y, size, bar_h, color, window, cx);
+                    paint_text(label, x0 + 2.0, ty, size, text_h, color, window, cx);
                 });
             }
             continue;
