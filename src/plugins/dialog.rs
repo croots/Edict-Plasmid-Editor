@@ -5,7 +5,10 @@
 
 use std::sync::Arc;
 
-use gpui::{div, prelude::*, px, AnyElement, Context, Entity, FontWeight, Subscription, WeakEntity, Window};
+use gpui::{
+    div, prelude::*, px, AnyElement, Context, Entity, FontWeight, HighlightStyle, InteractiveText, StyledText, Subscription, WeakEntity,
+    Window,
+};
 
 use super::form::{FormEvent, SettingsForm};
 use super::manifest::Action;
@@ -811,7 +814,7 @@ impl PluginView {
                 .flex()
                 .flex_row()
                 .gap_3()
-                .child(div().flex_1().text_color(theme::muted_text()).child(format!(
+                .child(div().flex_1().min_w_0().text_color(theme::muted_text()).child(format!(
                     "If you publish results from {name}, please cite {}:",
                     if cites.len() == 1 { "this" } else { "these" }
                 )))
@@ -829,20 +832,22 @@ impl PluginView {
                 ),
         );
         for (i, c) in cites.iter().enumerate() {
-            let text = c.text.split_whitespace().collect::<Vec<_>>().join(" ");
-            let mut line = div().flex().flex_row().flex_wrap().gap_x_1().child(text);
-            if let Some(link) = c.link() {
-                let shown = c.doi.as_ref().map(|doi| format!("doi:{doi}")).unwrap_or_else(|| link.clone());
-                line = line.child(
-                    div()
-                        .id(("citation-link", i))
-                        .text_color(theme::accent())
-                        .cursor_pointer()
-                        .child(shown)
-                        .on_click(move |_, _, cx| cx.open_url(&link)),
-                );
-            }
-            d = d.child(line);
+            // One run of text with the link inline, so the whole citation wraps to
+            // the dialog's width instead of sitting in a row that can't shrink.
+            let mut text = c.text.split_whitespace().collect::<Vec<_>>().join(" ");
+            let line = match c.link() {
+                Some(link) => {
+                    let shown = c.doi.as_ref().map(|doi| format!("doi:{doi}")).unwrap_or_else(|| link.clone());
+                    text.push(' ');
+                    let range = text.len()..text.len() + shown.len();
+                    text.push_str(&shown);
+                    let styled = StyledText::new(text)
+                        .with_highlights([(range.clone(), HighlightStyle { color: Some(theme::accent()), ..Default::default() })]);
+                    InteractiveText::new(("citation", i), styled).on_click(vec![range], move |_, _, cx| cx.open_url(&link)).into_any_element()
+                }
+                None => text.into_any_element(),
+            };
+            d = d.child(div().w_full().min_w_0().child(line));
         }
         Some(d.into_any_element())
     }

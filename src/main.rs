@@ -22,6 +22,7 @@ mod edna;
 mod plugins;
 mod primer_view;
 mod primers;
+mod prompt;
 mod sbol;
 mod seq;
 mod sequence_info;
@@ -58,6 +59,7 @@ fn main() {
         tasks::init(cx);
         plugins::init(cx);
         primers::init(cx);
+        prompt::init(cx);
         workspace::bind_keys(cx);
         let bounds = Bounds::centered(None, size(px(1400.0), px(900.0)), cx);
         cx.open_window(
