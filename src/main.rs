@@ -1,6 +1,7 @@
 mod about;
 mod attach_dialog;
 mod blast;
+mod cloning;
 mod editor;
 mod enzyme_data;
 mod enzymes;

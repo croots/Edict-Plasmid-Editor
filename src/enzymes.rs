@@ -237,6 +237,66 @@ pub fn wrap_span(a: i64, b: i64, n: usize) -> Vec<(usize, usize)> {
     if b0 <= n { vec![(a0 as usize, b0 as usize)] } else { vec![(a0 as usize, n as usize), (0, (b0 - n) as usize)] }
 }
 
+/// The single-stranded end a cut leaves, written as the bases it covers on the top
+/// strand. Two ends ligate when their overhangs read the same here (see
+/// [`crate::cloning::golden_gate`]): whichever strand each one is actually carried on,
+/// annealing makes the top-strand bases agree.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Overhang {
+    /// The single-stranded region's bases, 5'→3' along the top strand.
+    pub bases: Vec<u8>,
+    /// A 5' overhang (what every type IIS enzyme used for assembly leaves); false for
+    /// a recessed 5' end, i.e. a 3' overhang.
+    pub five_prime: bool,
+}
+
+impl Overhang {
+    pub fn len(&self) -> usize {
+        self.bases.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bases.is_empty()
+    }
+
+    /// Reads the same on the other strand, so a part carrying it can join flipped.
+    pub fn palindromic(&self) -> bool {
+        model::reverse_complement(&self.bases).eq_ignore_ascii_case(&self.bases)
+    }
+
+    /// The same end seen from the other strand, for a part turned around: an end's
+    /// strand swaps but a 5' overhang stays a 5' overhang.
+    pub fn flipped(&self) -> Overhang {
+        Overhang { bases: model::reverse_complement(&self.bases), five_prime: self.five_prime }
+    }
+
+    /// "5′ AATT".
+    pub fn text(&self) -> String {
+        format!("{} {}", if self.five_prime { "5′" } else { "3′" }, String::from_utf8_lossy(&self.bases))
+    }
+}
+
+/// The overhang left by a cut whose top-strand boundary is `top` and whose bottom
+/// boundary is `top + o`, as top-strand bases. `None` for a blunt cut.
+///
+/// A 5' cut (`o > 0`) leaves the bases just after the top boundary single-stranded; a
+/// 3' cut (`o < 0`) the bases just before it. Positions wrap, so a cut near the origin
+/// of a circular sequence reads through it.
+pub fn overhang_at(seq: &[u8], top: usize, o: i32) -> Option<Overhang> {
+    let n = seq.len();
+    if o == 0 || n == 0 {
+        return None;
+    }
+    let span = o.unsigned_abs() as usize;
+    if span > n {
+        return None;
+    }
+    // Where the single-stranded run starts on the top strand.
+    let from = if o > 0 { top % n } else { (top % n + n - span) % n };
+    let bases = (0..span).map(|i| seq[(from + i) % n]).collect();
+    Some(Overhang { bases, five_prime: o > 0 })
+}
+
 /// The end of a fragment: where an enzyme cut it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct End {
@@ -302,6 +362,25 @@ pub fn fragment_bases(seq: &[u8], f: &Fragment) -> Vec<u8> {
     } else {
         seq[f.start..].iter().chain(&seq[..f.start + f.len - n]).copied().collect()
     }
+}
+
+/// The overhangs at a fragment's two ends, as top-strand bases: (left, right). An end
+/// is `None` where the fragment runs to the end of a linear sequence, or where the cut
+/// was blunt.
+///
+/// Note where each one's bases sit relative to [`fragment_bases`]: a 5' overhang's
+/// bases open the fragment's own top strand at the left end and belong to the *next*
+/// fragment at the right end, and a 3' overhang's the other way about. Either way the
+/// fragments' top strands tile the sequence exactly, so parts joined at matching
+/// overhangs concatenate without doubling the overhang up.
+pub fn fragment_overhangs(seq: &[u8], f: &Fragment) -> (Option<Overhang>, Option<Overhang>) {
+    let n = seq.len();
+    if n == 0 || f.circular {
+        return (None, None);
+    }
+    let left = f.left.and_then(|e| overhang_at(seq, f.start, e.overhang));
+    let right = f.right.and_then(|e| overhang_at(seq, (f.start + f.len) % n, e.overhang));
+    (left, right)
 }
 
 /// The features that lie wholly inside the fragment, moved to its coordinates. A
