@@ -150,7 +150,7 @@ const STEM_CHARS: usize = 12;
 pub fn suggested_name(parts: &[Part], assembly: &Assembly) -> String {
     let mut stems: Vec<&str> = Vec::new();
     for step in &assembly.parts {
-        let stem = parts[step.part].source.stem();
+        let stem = parts[step.part].source.file_stem();
         if !stems.contains(&stem) {
             stems.push(stem);
         }
@@ -318,5 +318,13 @@ mod tests {
         assert_eq!(suggested_name(&parts, &circle), "pUC19-gfp");
         let linear = Assembly { parts: vec![step(0, false)], circular: false, junctions: Vec::new() };
         assert_eq!(suggested_name(&parts, &linear), "pUC19-linear");
+
+        // A part amplified before it went in the mix is still named after its file:
+        // the marker on an amplicon's stem is for reading a parts list.
+        let amplified = vec![
+            Part { source: Source::File { stem: format!("pUC19{}", crate::cloning::AMPLICON_SUFFIX) }, ..parts[0].clone() },
+            parts[1].clone(),
+        ];
+        assert_eq!(suggested_name(&amplified, &circle), "pUC19-gfp");
     }
 }

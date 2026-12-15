@@ -152,7 +152,7 @@ impl Input {
         // Said in the set-up, where the template was chosen, rather than in the
         // reaction's banner, which is kept for what is actually wrong.
         self.warnings = amplicon.warnings.iter().map(|w| w.clone().into()).collect();
-        Some((format!("{}-pcr", self.name), amplicon.seq, false, amplicon.features))
+        Some((format!("{}{}", self.name, cloning::AMPLICON_SUFFIX), amplicon.seq, false, amplicon.features))
     }
 
     /// The groups this input's picked fragments fill, as the table shows them:
@@ -493,7 +493,7 @@ impl GoldenGateView {
                             .take(4)
                             .collect(),
                         tag: part_tag(part),
-                        stem: name_piece(part.source.stem()),
+                        stem: name_piece(part.source.file_stem()),
                     }
                 })
                 .collect();
@@ -2017,7 +2017,7 @@ fn part_tag(part: &Part) -> String {
     };
     named(&["CDS", "gene"])
         .or_else(|| named(&["promoter", "terminator", "rep_origin", "RBS", "regulatory", "misc_RNA", "ncRNA", "mRNA"]))
-        .unwrap_or_else(|| name_piece(part.source.stem()))
+        .unwrap_or_else(|| name_piece(part.source.file_stem()))
 }
 
 /// Names for a set of products that say how they differ: the backbone, then what

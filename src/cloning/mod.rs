@@ -34,7 +34,19 @@ impl Source {
             Source::File { stem } | Source::Digest { stem, .. } => stem,
         }
     }
+
+    /// The file it came from as a product's name says it: without the marker put on
+    /// an amplicon's stem, which is there for reading a parts list rather than for
+    /// naming the files a reaction makes.
+    pub fn file_stem(&self) -> &str {
+        let stem = self.stem();
+        stem.strip_suffix(AMPLICON_SUFFIX).filter(|s| !s.is_empty()).unwrap_or(stem)
+    }
 }
+
+/// What a tool adds to a file's stem when what goes in the mix is a PCR product of
+/// that file rather than the file itself.
+pub const AMPLICON_SUFFIX: &str = "-pcr";
 
 /// One piece of DNA in a reaction.
 #[derive(Clone, Debug, PartialEq)]
