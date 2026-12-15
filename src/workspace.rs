@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use gpui::{
-    actions, div, ExternalPaths, prelude::*, px, uniform_list, App, Context, Entity, FocusHandle, Hsla, KeyBinding, MouseButton,
+    actions, deferred, div, ExternalPaths, prelude::*, px, uniform_list, App, Context, Entity, FocusHandle, Hsla, KeyBinding, MouseButton,
     PathPromptOptions, PromptLevel, ScrollStrategy, SharedString, UniformListScrollHandle, Window,
 };
 
@@ -1051,7 +1051,6 @@ impl Workspace {
             .flex_row()
             .flex_none()
             .items_center()
-            .gap_1()
             .h(px(36.0))
             .px_3()
             .bg(theme::panel())
@@ -1059,11 +1058,11 @@ impl Workspace {
             .border_r_1()
             .border_color(theme::border())
             .text_sm()
+            .text_color(theme::muted_text())
             .cursor_pointer()
             .when(self.tools_open, |d| d.bg(theme::hover()))
             .hover(|s| s.bg(theme::hover()))
-            .child("Tools")
-            .child(div().text_xs().text_color(theme::muted_text()).child("▾"))
+            .child("▾")
             // Mouse-down, so a click while the menu is open closes it: the menu's
             // own mouse-down-out handler sees the same event and agrees.
             .on_mouse_down(
@@ -1806,7 +1805,8 @@ impl Render for Workspace {
                             .flex_none()
                             .child(self.tools_button(cx))
                             .child(div().flex_1().min_w_0().child(self.tab_strip(cx)))
-                            .when(self.tools_open, |d| d.child(self.tools_menu(cx))),
+                            // Deferred, so it paints over the open tab's body below.
+                            .when(self.tools_open, |d| d.child(deferred(self.tools_menu(cx)).with_priority(1))),
                     )
                     .child(
                         div()
