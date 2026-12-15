@@ -282,6 +282,9 @@ struct Component {
     /// What this part is called when a product is named after it: the coding feature
     /// it carries, which is what tells two alternatives for one slot apart.
     tag: String,
+    /// The part holds only part of the feature it is named for. Where two alternatives
+    /// are the same gene cut differently, this is the whole difference between them.
+    tag_cut: bool,
     /// The file it came from, the fallback when the tag does not distinguish.
     stem: String,
 }
@@ -503,6 +506,7 @@ impl GoldenGateView {
                 .enumerate()
                 .map(|(k, step)| {
                     let part = &parts[step.part];
+                    let tag = part_tag(part);
                     Component {
                         name: part.name.clone().into(),
                         flipped: step.flipped,
@@ -516,10 +520,16 @@ impl GoldenGateView {
                             .features
                             .iter()
                             .filter(|f| !f.label.trim().is_empty() && f.kind != primers::KIND)
-                            .map(|f| f.label.clone().into())
+                            // Said out loud where the part holds only part of one, since
+                            // that is what a name ending in "-partial" is about.
+                            .map(|f| match f.cuts() {
+                                (false, false) => f.label.clone().into(),
+                                _ => SharedString::from(format!("{} (partial)", f.label)),
+                            })
                             .take(4)
                             .collect(),
-                        tag: part_tag(part),
+                        tag: tag.0,
+                        tag_cut: tag.1,
                         stem: name_piece(part.source.file_stem()),
                     }
                 })
@@ -2033,8 +2043,9 @@ fn name_piece(s: &str) -> String {
 
 /// What a part is called when a product is named after it: the coding feature it
 /// carries, which is what tells two alternatives for one slot apart, and otherwise
-/// the file it came from.
-fn part_tag(part: &Part) -> String {
+/// the file it came from. The flag says the part holds only part of that feature,
+/// which is what tells the whole gene from the one the primers cut into.
+fn part_tag(part: &Part) -> (String, bool) {
     // The one the part is mostly made of, not merely the first: a fragment carries
     // whatever the cut left of the feature next door too, and a few bases of a
     // neighbour should not name the product.
@@ -2043,12 +2054,30 @@ fn part_tag(part: &Part) -> String {
             .iter()
             .filter(|f| kinds.contains(&f.kind.as_str()) && !f.label.trim().is_empty() && f.kind != primers::KIND)
             .min_by_key(|f| std::cmp::Reverse(f.segments.iter().map(|&(s, e)| e.saturating_sub(s)).sum::<usize>()))
-            .map(|f| name_piece(&f.label))
-            .filter(|s| !s.is_empty())
+            .map(|f| (name_piece(&f.label), f.cuts() != (false, false)))
+            .filter(|(s, _)| !s.is_empty())
     };
     named(&["CDS", "gene"])
         .or_else(|| named(&["promoter", "terminator", "rep_origin", "RBS", "regulatory", "misc_RNA", "ncRNA", "mRNA"]))
-        .unwrap_or_else(|| name_piece(part.source.file_stem()))
+        .unwrap_or_else(|| (name_piece(part.source.file_stem()), false))
+}
+
+/// What a name says about a part that holds only part of the feature it is named for.
+const PARTIAL_SUFFIX: &str = "-partial";
+
+/// How the part filling a slot is named while the products are being told apart. Each
+/// is tried in turn: the first is what a user reads most easily, the last always says
+/// something.
+#[derive(Clone, Copy)]
+enum By {
+    /// The feature the part carries.
+    Feature,
+    /// The same, marked where the part holds only part of that feature. Two versions
+    /// of one gene — the whole thing, and the one whose stop codon the primers
+    /// replaced — carry the same label, so this is all there is to tell them apart.
+    PartialFeature,
+    /// The file the part came from.
+    File,
 }
 
 /// Names for a set of products that say how they differ: the backbone, then what
@@ -2063,37 +2092,42 @@ fn distinguishing_names(products: &[&[Component]]) -> Option<Vec<String>> {
     }
     // What fills each slot of each product: the slot numbers a component covers are
     // the group range it was given, so a part filling two slots fills both.
-    let filled = |cs: &[Component]| -> std::collections::BTreeMap<usize, (String, String)> {
+    fn filled(cs: &[Component]) -> std::collections::BTreeMap<usize, &Component> {
         let mut out = std::collections::BTreeMap::new();
         for c in cs.iter() {
             let Some((from, to)) = c.group else { continue };
             for slot in from..=to {
-                out.insert(slot, (c.tag.clone(), c.stem.clone()));
+                out.insert(slot, c);
             }
         }
         out
-    };
-    let slots: Vec<std::collections::BTreeMap<usize, (String, String)>> = products.iter().map(|cs| filled(cs)).collect();
+    }
+    let slots: Vec<std::collections::BTreeMap<usize, &Component>> = products.iter().map(|cs| filled(cs)).collect();
     // The backbone names the product; without one there is nothing to build on.
-    let bases: Vec<String> = slots.iter().map(|s| s.get(&1).map(|(_, stem)| stem.clone()).unwrap_or_default()).collect();
+    let bases: Vec<String> = slots.iter().map(|s| s.get(&1).map(|c| c.stem.clone()).unwrap_or_default()).collect();
     if bases.iter().any(|b| b.is_empty()) {
         return None;
     }
+    let piece = |c: &Component, by: By| match by {
+        By::Feature => c.tag.clone(),
+        By::PartialFeature if c.tag_cut => format!("{}{PARTIAL_SUFFIX}", c.tag),
+        By::PartialFeature => c.tag.clone(),
+        By::File => c.stem.clone(),
+    };
 
     // The slots the products disagree about, which is what their names have to say.
     let every: std::collections::BTreeSet<usize> = slots.iter().flat_map(|s| s.keys().copied()).filter(|&k| k > 1).collect();
-    let differs = |slot: usize, by_stem: bool| {
-        let read = |s: &std::collections::BTreeMap<usize, (String, String)>| {
-            s.get(&slot).map(|(tag, stem)| if by_stem { stem.clone() } else { tag.clone() }).unwrap_or_default()
-        };
+    let differs = |slot: usize, by: By| {
+        let read = |s: &std::collections::BTreeMap<usize, &Component>| s.get(&slot).map(|c| piece(c, by)).unwrap_or_default();
         slots.iter().map(read).collect::<std::collections::BTreeSet<_>>().len() > 1
     };
 
-    // Try the parts' own names first, then the files they came from: whichever tells
-    // the products apart. Both can fail — two products can differ only in the order
-    // their parts went round — and then the caller falls back.
-    for by_stem in [false, true] {
-        let marks: Vec<usize> = every.iter().copied().filter(|&slot| differs(slot, by_stem)).collect();
+    // Try the parts' own names first, then those names with the cut ones marked, then
+    // the files they came from: whichever tells the products apart. All three can fail
+    // — two products can differ only in the order their parts went round — and then
+    // the caller falls back.
+    for by in [By::Feature, By::PartialFeature, By::File] {
+        let marks: Vec<usize> = every.iter().copied().filter(|&slot| differs(slot, by)).collect();
         if marks.is_empty() {
             continue;
         }
@@ -2104,10 +2138,7 @@ fn distinguishing_names(products: &[&[Component]]) -> Option<Vec<String>> {
                 let mut out = base.clone();
                 let mut last = String::new();
                 for &slot in &marks {
-                    let piece = s
-                        .get(&slot)
-                        .map(|(tag, stem)| if by_stem { stem.clone() } else { tag.clone() })
-                        .unwrap_or_else(|| "none".to_string());
+                    let piece = s.get(&slot).map(|c| piece(c, by)).unwrap_or_else(|| "none".to_string());
                     // A part filling two slots would otherwise say its name twice.
                     if piece != last && !piece.is_empty() {
                         out.push('-');
@@ -2404,8 +2435,14 @@ mod naming_tests {
             group,
             features: Vec::new(),
             tag: tag.into(),
+            tag_cut: false,
             stem: stem.into(),
         }
+    }
+
+    /// The same, holding only part of the feature it is named for.
+    fn cut_component(group: Option<(usize, usize)>, tag: &str, stem: &str) -> Component {
+        Component { tag_cut: true, ..component(group, tag, stem) }
     }
 
     /// The design in the screenshot: one backbone, one terminator, and two plasmids
@@ -2424,6 +2461,28 @@ mod naming_tests {
         ];
         let names = distinguishing_names(&[&one, &two]).expect("the CDS tells them apart");
         assert_eq!(names, vec!["pSTAB-CDS1".to_string(), "pSTAB-CDS2".to_string()]);
+    }
+
+    /// The bug this guards: a slot filled by the whole of a gene in one product and by
+    /// the part of it a primer left in another carries the same label both times, so
+    /// the names fell back to the files — and when both come off one plasmid, those
+    /// are the same too and the products ended up sharing a name. Which of them is cut
+    /// is the difference, so that is what the names say.
+    #[test]
+    fn a_gene_cut_short_is_told_from_the_whole_one() {
+        let whole = vec![component(Some((1, 1)), "pSTAB", "pSTAB"), component(Some((2, 2)), "gfp", "pSTAB")];
+        let cut = vec![component(Some((1, 1)), "pSTAB", "pSTAB"), cut_component(Some((2, 2)), "gfp", "pSTAB")];
+        let names = distinguishing_names(&[&whole, &cut]).expect("the cut tells them apart");
+        assert_eq!(names, vec!["pSTAB-gfp".to_string(), "pSTAB-gfp-partial".to_string()]);
+
+        // Two genes with names of their own are still told apart by those names, cut
+        // or not: the marker is only brought out when the labels tie.
+        let a = vec![component(Some((1, 1)), "pSTAB", "pSTAB"), cut_component(Some((2, 2)), "CDS1", "a")];
+        let b = vec![component(Some((1, 1)), "pSTAB", "pSTAB"), component(Some((2, 2)), "CDS2", "b")];
+        assert_eq!(
+            distinguishing_names(&[&a, &b]),
+            Some(vec!["pSTAB-CDS1".to_string(), "pSTAB-CDS2".to_string()])
+        );
     }
 
     /// A part filling two slots says its name once rather than once per slot. Here
