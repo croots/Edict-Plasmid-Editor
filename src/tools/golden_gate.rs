@@ -59,6 +59,17 @@ impl Digest {
     }
 }
 
+/// The DNA one input puts in the mix, ready to be cut: the file itself, or an amplicon
+/// of it along with where on the file that amplicon was copied from.
+struct Molecule {
+    /// What the fragments are named after, with the amplicon marker when it is one.
+    stem: String,
+    seq: Vec<u8>,
+    circular: bool,
+    features: Vec<Feature>,
+    copied: Option<cloning::Copied>,
+}
+
 /// One piece of DNA going into the reaction.
 struct Input {
     /// The file's stem, which product names are built from.
@@ -112,25 +123,32 @@ impl Input {
     fn refresh(&mut self, mix: &[usize]) {
         self.notes.clear();
         self.warnings.clear();
-        let Some((stem, seq, circular, features)) = self.digested() else {
+        let Some(m) = self.digested() else {
             self.digest = Digest::default();
             return;
         };
-        let fragments = cloning::digest_parts(&stem, &seq, circular, &features, mix);
-        let spans: Vec<Vec<(usize, usize)>> = fragments.iter().map(|p| fragment_span(p, seq.len())).collect();
+        let fragments = cloning::digest_parts(&m.stem, &m.seq, m.circular, &m.features, mix, m.copied);
+        let spans: Vec<Vec<(usize, usize)>> = fragments.iter().map(|p| fragment_span(p, m.seq.len())).collect();
         let picks = if spans == self.digest.spans && self.digest.picks.len() == fragments.len() {
             std::mem::take(&mut self.digest.picks)
         } else {
             default_picks(&fragments)
         };
-        self.digest = Digest { len: seq.len(), circular, features, fragments, spans, picks };
+        self.digest = Digest { len: m.seq.len(), circular: m.circular, features: m.features, fragments, spans, picks };
     }
 
     /// The molecule that actually goes in the mix: the file as it is, or the amplicon
-    /// the user picked. `None` when the PCR cannot be run, with the reason noted.
-    fn digested(&mut self) -> Option<(String, Vec<u8>, bool, Vec<Feature>)> {
+    /// the user picked, in which case where that amplicon sits on the file comes with
+    /// it. `None` when the PCR cannot be run, with the reason noted.
+    fn digested(&mut self) -> Option<Molecule> {
         let Some(ix) = self.pcr else {
-            return Some((self.name.clone(), self.seq.clone(), self.circular, self.features.clone()));
+            return Some(Molecule {
+                stem: self.name.clone(),
+                seq: self.seq.clone(),
+                circular: self.circular,
+                features: self.features.clone(),
+                copied: None,
+            });
         };
         let pair = self.amplicons.get(ix)?;
         let name = |i: usize| self.primers.get(i).map(|a| a.name.clone()).unwrap_or_default();
@@ -152,7 +170,16 @@ impl Input {
         // Said in the set-up, where the template was chosen, rather than in the
         // reaction's banner, which is kept for what is actually wrong.
         self.warnings = amplicon.warnings.iter().map(|w| w.clone().into()).collect();
-        Some((format!("{}{}", self.name, cloning::AMPLICON_SUFFIX), amplicon.seq, false, amplicon.features))
+        // The forward primer's tail leads the product, so the template's own bases
+        // start that far in.
+        let lead = self.primers.get(pair.fwd).map(|a| a.tail.len()).unwrap_or(0);
+        Some(Molecule {
+            stem: format!("{}{}", self.name, cloning::AMPLICON_SUFFIX),
+            seq: amplicon.seq,
+            circular: false,
+            features: amplicon.features,
+            copied: Some(cloning::Copied { len: self.seq.len(), from: pair.start, lead, span: pair.len }),
+        })
     }
 
     /// The groups this input's picked fragments fill, as the table shows them:
@@ -2329,7 +2356,7 @@ mod tests {
         seq.extend_from_slice(b"GGTCTCACCCCGGGGGGGGGG");
         // Put a site astride the origin by rotating the circle.
         let rotated: Vec<u8> = seq[8..].iter().chain(&seq[..8]).copied().collect();
-        let parts = cloning::digest_parts("p", &rotated, true, &[], &[ix("BsaI")]);
+        let parts = cloning::digest_parts("p", &rotated, true, &[], &[ix("BsaI")], None);
         assert_eq!(parts.len(), 2);
         let spans: Vec<Vec<(usize, usize)>> = parts.iter().map(|p| fragment_span(p, rotated.len())).collect();
         let covered: usize = spans.iter().flatten().map(|&(s, e)| e - s).sum();
@@ -2345,7 +2372,7 @@ mod tests {
     #[test]
     fn default_picks_are_the_ligatable_fragments() {
         let seq = b"TTTTGGTCTCAAAAACCCCCCCCCCGGTCTCAGGGGTTTTTTTTTT".to_vec();
-        let parts = cloning::digest_parts("p", &seq, false, &[], &[ix("BsaI")]);
+        let parts = cloning::digest_parts("p", &seq, false, &[], &[ix("BsaI")], None);
         let picks = default_picks(&parts);
         assert_eq!(picks.len(), parts.len());
         for (p, on) in parts.iter().zip(&picks) {
@@ -2354,7 +2381,7 @@ mod tests {
         assert!(picks.iter().any(|&o| o), "the middle fragment ligates: {picks:?}");
         assert!(picks.iter().any(|&o| !o), "the outer fragments do not");
 
-        let whole = cloning::digest_parts("p", b"AAAACCCCGGGGTTTT", true, &[], &[ix("BsaI")]);
+        let whole = cloning::digest_parts("p", b"AAAACCCCGGGGTTTT", true, &[], &[ix("BsaI")], None);
         assert_eq!(default_picks(&whole), vec![true]);
     }
 }

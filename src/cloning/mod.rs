@@ -23,8 +23,14 @@ pub enum Source {
     /// A whole open document or file, uncut.
     File { stem: String },
     /// One fragment of a digest: the file it came from, the enzymes in the mix that
-    /// cut it, and where the fragment starts in that file.
-    Digest { stem: String, enzymes: Vec<usize>, start: usize },
+    /// cut it, where the fragment starts in the molecule that was cut, and which bases
+    /// of the file it covers (1-based and inclusive, wrapped round the origin).
+    ///
+    /// The last two differ when what went in the mix is a PCR product of the file: the
+    /// digest is drawn in the product's own coordinates, while the fragment is named
+    /// for the stretch of the file it carries, which is what tells two products of one
+    /// plasmid apart.
+    Digest { stem: String, enzymes: Vec<usize>, start: usize, span: (usize, usize) },
 }
 
 impl Source {
@@ -47,6 +53,43 @@ impl Source {
 /// What a tool adds to a file's stem when what goes in the mix is a PCR product of
 /// that file rather than the file itself.
 pub const AMPLICON_SUFFIX: &str = "-pcr";
+
+/// Where the molecule being cut sits on the file it was copied from.
+///
+/// A PCR product is not the molecule the user has a map of: its coordinates begin in a
+/// primer tail, which is on no template at all, and two products of one plasmid both
+/// begin at base 1. A digest of a copy therefore carries this along, so that each
+/// fragment can be named for the stretch of the file it holds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Copied {
+    /// How long the file is, which is what positions on it wrap round.
+    pub len: usize,
+    /// Where the copied stretch begins on the file, top strand.
+    pub from: usize,
+    /// Bases at the front of the copy that are on no template: the forward primer's
+    /// tail, which the product carries but the file does not.
+    pub lead: usize,
+    /// How much of the copy is the file's own, the tails at either end aside.
+    pub span: usize,
+}
+
+impl Copied {
+    /// Which bases of the file a `[start, end)` stretch of the copy covers: 1-based,
+    /// inclusive, and wrapped round the origin. A stretch that is all primer tail
+    /// holds no base of the file, and comes back as the one base it abuts.
+    pub fn trace(&self, start: usize, end: usize) -> (usize, usize) {
+        if self.len == 0 {
+            return (1, 1);
+        }
+        // The last base of the copy that the file has one of: past it there is only
+        // the reverse primer's tail.
+        let last = self.lead + self.span.max(1) - 1;
+        let lo = start.clamp(self.lead, last);
+        let hi = end.clamp(lo + 1, last + 1);
+        let base = |i: usize| (self.from + i - self.lead) % self.len + 1;
+        (base(lo), base(hi - 1))
+    }
+}
 
 /// One piece of DNA in a reaction.
 #[derive(Clone, Debug, PartialEq)]
@@ -116,7 +159,17 @@ pub fn flip_features(features: &[Feature], len: usize) -> Vec<Feature> {
 
 /// Every fragment a digest with `enzymes` leaves of one sequence, as parts. A sequence
 /// no enzyme cuts comes back as a single part: the molecule itself.
-pub fn digest_parts(stem: &str, seq: &[u8], circular: bool, features: &[Feature], enzyme_set: &[usize]) -> Vec<Part> {
+///
+/// `copied` says where `seq` sits on the file named by `stem`, for a digest of a PCR
+/// product; `None` when the file itself is what is being cut.
+pub fn digest_parts(
+    stem: &str,
+    seq: &[u8],
+    circular: bool,
+    features: &[Feature],
+    enzyme_set: &[usize],
+    copied: Option<Copied>,
+) -> Vec<Part> {
     let n = seq.len();
     if n == 0 {
         return Vec::new();
@@ -134,14 +187,16 @@ pub fn digest_parts(stem: &str, seq: &[u8], circular: bool, features: &[Feature]
         .iter()
         .map(|f| {
             let (left, right) = enzymes::fragment_overhangs(seq, f);
+            let bases = enzymes::fragment_bases(seq, f);
+            let span = source_span(copied, n, f.start, bases.len());
             let source = if f.circular {
                 Source::File { stem: stem.to_string() }
             } else {
-                Source::Digest { stem: stem.to_string(), enzymes: cut_by.clone(), start: f.start }
+                Source::Digest { stem: stem.to_string(), enzymes: cut_by.clone(), start: f.start, span }
             };
             Part {
-                name: part_name(stem, f, &cut_by),
-                seq: enzymes::fragment_bases(seq, f),
+                name: part_name(stem, f, &cut_by, span),
+                seq: bases,
                 features: enzymes::fragment_features(features, n, f),
                 circular: f.circular,
                 left,
@@ -152,13 +207,26 @@ pub fn digest_parts(stem: &str, seq: &[u8], circular: bool, features: &[Feature]
         .collect()
 }
 
-/// "pUC19" for an uncut molecule, "pUC19 · BsaI 2,413" for a fragment.
-fn part_name(stem: &str, f: &enzymes::Fragment, cut_by: &[usize]) -> String {
+/// "pUC19" for an uncut molecule, "pUC19 · BsaI 2,413–3,180" for a fragment: the bases
+/// of the file it is made of, which is what tells one fragment from another.
+fn part_name(stem: &str, f: &enzymes::Fragment, cut_by: &[usize], span: (usize, usize)) -> String {
     if f.circular || cut_by.is_empty() {
         return stem.to_string();
     }
     let names: Vec<&str> = cut_by.iter().map(|&ix| enzymes::all()[ix].name).collect();
-    format!("{stem} · {} {}", names.join("+"), crate::editor::thousands(f.start + 1))
+    let (first, last) = span;
+    format!("{stem} · {} {}–{}", names.join("+"), crate::editor::thousands(first), crate::editor::thousands(last))
+}
+
+/// Which bases of the file a fragment `len` long starting at `start` covers, 1-based
+/// and inclusive: its own coordinates when the file itself was cut, and the stretch of
+/// the file it was copied from when it comes off a PCR product.
+fn source_span(copied: Option<Copied>, n: usize, start: usize, len: usize) -> (usize, usize) {
+    match copied {
+        Some(c) => c.trace(start, start + len),
+        None if n == 0 => (1, 1),
+        None => (start + 1, (start + len.max(1) - 1) % n + 1),
+    }
 }
 
 #[cfg(test)]
@@ -195,7 +263,7 @@ mod tests {
 
     #[test]
     fn a_sequence_no_enzyme_cuts_is_one_part() {
-        let parts = digest_parts("p", b"AAAACCCCGGGGTTTT", true, &[], &[ix("BsaI")]);
+        let parts = digest_parts("p", b"AAAACCCCGGGGTTTT", true, &[], &[ix("BsaI")], None);
         assert_eq!(parts.len(), 1);
         assert!(parts[0].circular);
         assert_eq!(parts[0].name, "p");
@@ -207,7 +275,7 @@ mod tests {
         // BsaI is GGTCTC(1/5): it cuts 1 past the site on the top strand and 5 past it
         // on the bottom, leaving a 4-base 5' overhang.
         let seq = b"TTTTGGTCTCAAAAACCCCCCCCCCGGGGGGGGGGTTTTT".to_vec();
-        let parts = digest_parts("p", &seq, false, &[], &[ix("BsaI")]);
+        let parts = digest_parts("p", &seq, false, &[], &[ix("BsaI")], None);
         assert_eq!(parts.len(), 2);
         // The cut's top boundary is 1 base past the site, so the overhang is the 4
         // bases after it, which open the downstream fragment.
@@ -220,6 +288,40 @@ mod tests {
         assert!(parts[0].left.is_none() && parts[1].right.is_none());
         // And the fragments tile the sequence.
         assert_eq!([parts[0].seq.clone(), parts[1].seq.clone()].concat(), seq);
+    }
+
+    /// The bug this guards: two PCR products of one plasmid were both named for base
+    /// 18 — where the enzyme cuts its own primer tail — which told the user nothing
+    /// and nothing apart. A fragment off an amplicon is named for the bases of the
+    /// plasmid it holds.
+    #[test]
+    fn a_fragment_off_an_amplicon_is_named_for_the_bases_of_its_template() {
+        let seq = b"TTTTGGTCTCAAAAACCCCCCCCCCGGGGGGGGGGTTTTT".to_vec();
+        // The product's first 4 bases are primer tail; the rest was copied from base
+        // 1,000 of a 5,000 bp plasmid onwards.
+        let copied = Copied { len: 5_000, from: 1_000, lead: 4, span: seq.len() - 4 };
+        let parts = digest_parts("p", &seq, false, &[], &[ix("BsaI")], Some(copied));
+        assert_eq!(parts.len(), 2);
+        // The upstream fragment is the tail plus the site: the tail has no place on
+        // the plasmid, so it is reported from the first template base it reaches.
+        assert_eq!(parts[0].name, "p · BsaI 1,001–1,007");
+        assert_eq!(parts[1].name, "p · BsaI 1,008–1,036");
+        // The same digest of the file itself is named in the file's own coordinates.
+        let own = digest_parts("p", &seq, false, &[], &[ix("BsaI")], None);
+        assert_eq!(own[0].name, "p · BsaI 1–11");
+        assert_eq!(own[1].name, "p · BsaI 12–40");
+    }
+
+    /// A template position wraps the origin, so a fragment of a product that runs
+    /// through it is named for where it really is on the plasmid.
+    #[test]
+    fn traced_positions_wrap_the_origin() {
+        let copied = Copied { len: 1_000, from: 990, lead: 0, span: 100 };
+        // 20 bases from base 990 run off the end of the plasmid and back to its start.
+        assert_eq!(copied.trace(0, 20), (991, 10));
+        assert_eq!(copied.trace(10, 30), (1, 20));
+        // Past the copied stretch there is no template, so the last base of it stands.
+        assert_eq!(copied.trace(100, 120), (90, 90));
     }
 
     #[test]

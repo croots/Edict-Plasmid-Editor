@@ -299,7 +299,7 @@ mod tests {
         // A circular sequence with two BsaI sites pointing outwards, so cutting it
         // gives two fragments that can only go back together one way.
         let seq = b"GGTCTCATTTTCCCCCCCCCCCCCCCCCCCCGAGACCAAAAAAAAAAGGTCTCAGGGGCCCCCCCCCCCCCCCCCCCCGAGACCTTTTTTTTTT".to_vec();
-        let parts = digest_parts("p", &seq, true, &[], &[ix("BsaI")]);
+        let parts = digest_parts("p", &seq, true, &[], &[ix("BsaI")], None);
         assert!(parts.len() >= 2, "{} fragments", parts.len());
         let (out, _) = crate::cloning::golden_gate::assemble(&parts, &Default::default());
         let circles: Vec<&Assembly> = out.iter().filter(|a| a.circular).collect();
