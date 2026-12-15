@@ -9,7 +9,7 @@ use gpui::{
     PathPromptOptions, PromptLevel, ScrollStrategy, SharedString, UniformListScrollHandle, Window,
 };
 
-mod explorer;
+pub(crate) mod explorer;
 
 use crate::about::{self, AboutPanel};
 use crate::editor::SeqEditor;
@@ -691,6 +691,12 @@ impl Workspace {
             cx.notify();
             return;
         }
+        if self.tools_open {
+            self.tools_open = false;
+            self.refocus_editor(window, cx);
+            cx.notify();
+            return;
+        }
         if self.menu_open || self.settings_open || self.about.is_some() {
             self.menu_open = false;
             self.settings_open = false;
@@ -1058,10 +1064,15 @@ impl Workspace {
             .hover(|s| s.bg(theme::hover()))
             .child("Tools")
             .child(div().text_xs().text_color(theme::muted_text()).child("▾"))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.tools_open = !this.tools_open;
-                cx.notify();
-            }))
+            // Mouse-down, so a click while the menu is open closes it: the menu's
+            // own mouse-down-out handler sees the same event and agrees.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.tools_open = !this.tools_open;
+                    cx.notify();
+                }),
+            )
     }
 
     /// The drop-down of tools, built from the registry each time it opens.

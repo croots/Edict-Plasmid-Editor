@@ -948,7 +948,7 @@ impl Render for PaneGroup {
     }
 }
 
-struct TextTooltip(SharedString);
+pub(crate) struct TextTooltip(pub(crate) SharedString);
 
 impl Render for TextTooltip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {

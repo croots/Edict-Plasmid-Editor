@@ -57,7 +57,9 @@ pub fn feature_extent(segments: &[(usize, usize)], len: usize, circular: bool) -
     }
     let mut segs = segments.to_vec();
     segs.sort_unstable();
-    let mut best_gap = len - segs[segs.len() - 1].1 + segs[0].0; // across the origin
+    // Across the origin. Saturating: a file whose stated length disagrees with its
+    // segments (a truncated GenBank) must not take the whole app down with it.
+    let mut best_gap = len.saturating_sub(segs[segs.len() - 1].1) + segs[0].0;
     let mut extent = (segs[0].0, segs[segs.len() - 1].1);
     for i in 0..segs.len() - 1 {
         let gap = segs[i + 1].0.saturating_sub(segs[i].1);

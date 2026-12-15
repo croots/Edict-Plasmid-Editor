@@ -57,10 +57,10 @@ pub(super) struct TreeEdit {
 
 /// A tree entry being dragged.
 #[derive(Clone)]
-pub(super) struct DraggedEntry {
-    path: PathBuf,
+pub(crate) struct DraggedEntry {
+    pub(crate) path: PathBuf,
     name: SharedString,
-    is_dir: bool,
+    pub(crate) is_dir: bool,
 }
 
 impl Render for DraggedEntry {

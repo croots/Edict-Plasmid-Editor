@@ -28,11 +28,16 @@ pub struct Params {
     /// Stop after this many products, rather than exploring a design that has got out
     /// of hand.
     pub max_assemblies: usize,
+    /// How many states the search may visit. A design can have a vast search tree and
+    /// yet record nothing from it — a combinatorial library whose parts tile a circle
+    /// too long for `max_parts` never closes and never dead-ends — so the number of
+    /// products found is no bound on the work. This is.
+    pub max_steps: usize,
 }
 
 impl Default for Params {
     fn default() -> Self {
-        Params { max_parts: 10, max_assemblies: 200 }
+        Params { max_parts: 10, max_assemblies: 200, max_steps: 200_000 }
     }
 }
 
@@ -99,15 +104,26 @@ pub fn assemble(parts: &[Part], p: &Params) -> (Vec<Assembly>, bool) {
         }
     };
 
+    // Each end worked out once, and then who can follow whom: the search asks about
+    // these constantly, and flipping an overhang allocates.
+    let node_ends: Vec<(Option<Overhang>, Option<Overhang>)> = nodes.iter().map(|&s| ends(s)).collect();
+    let ligates = |a: usize, b: usize| match (node_ends[a].1.as_ref(), node_ends[b].0.as_ref()) {
+        (Some(r), Some(l)) => r == l && !r.is_empty(),
+        _ => false,
+    };
+    let succ: Vec<Vec<usize>> = (0..nodes.len()).map(|a| (0..nodes.len()).filter(|&b| ligates(a, b)).collect()).collect();
+    let pred: Vec<Vec<usize>> = (0..nodes.len()).map(|b| (0..nodes.len()).filter(|&a| ligates(a, b)).collect()).collect();
+
     let mut cycles: HashSet<Vec<Step>> = HashSet::new();
     let mut paths: HashSet<Vec<Step>> = HashSet::new();
+    let mut budget = p.max_steps;
 
     // Depth-first from every orientation of every part, extending to the right.
-    for &start in &nodes {
+    for start in 0..nodes.len() {
         let mut stack = vec![start];
-        let mut used: HashSet<usize> = HashSet::from([start.part]);
-        walk(start, &mut stack, &mut used, &nodes, &joins, p, &mut cycles, &mut paths, &mut truncated);
-        if cycles.len() + paths.len() >= p.max_assemblies {
+        let mut used: HashSet<usize> = HashSet::from([nodes[start].part]);
+        walk(start, &mut stack, &mut used, &nodes, &succ, &pred, p, &mut budget, &mut cycles, &mut paths, &mut truncated);
+        if budget == 0 || cycles.len() + paths.len() >= p.max_assemblies {
             truncated = true;
             break;
         }
@@ -143,49 +159,56 @@ pub fn assemble(parts: &[Part], p: &Params) -> (Vec<Assembly>, bool) {
 /// whenever the last step joins back to the first and a path when it can go no further.
 #[allow(clippy::too_many_arguments)]
 fn walk(
-    start: Step,
-    stack: &mut Vec<Step>,
+    start: usize,
+    stack: &mut Vec<usize>,
     used: &mut HashSet<usize>,
     nodes: &[Step],
-    joins: &impl Fn(Step, Step) -> Option<Overhang>,
+    succ: &[Vec<usize>],
+    pred: &[Vec<usize>],
     p: &Params,
+    budget: &mut usize,
     cycles: &mut HashSet<Vec<Step>>,
     paths: &mut HashSet<Vec<Step>>,
     truncated: &mut bool,
 ) {
-    if cycles.len() + paths.len() >= p.max_assemblies {
+    if cycles.len() + paths.len() >= p.max_assemblies || *budget == 0 {
         *truncated = true;
         return;
     }
+    *budget -= 1;
+    let steps = |stack: &[usize]| -> Vec<Step> { stack.iter().map(|&ix| nodes[ix]).collect() };
     let last = *stack.last().expect("walk is never called on an empty stack");
     // Closing back to the start makes a circle, which is a finished product.
-    if joins(last, start).is_some() {
-        cycles.insert(canonical(stack, true));
+    if succ[last].contains(&start) {
+        cycles.insert(canonical(&steps(stack), true));
     }
     let mut extended = false;
     if stack.len() < p.max_parts {
-        for &next in nodes {
-            if used.contains(&next.part) || joins(last, next).is_none() {
+        for &next in &succ[last] {
+            if used.contains(&nodes[next].part) {
                 continue;
             }
             extended = true;
             stack.push(next);
-            used.insert(next.part);
-            walk(start, stack, used, nodes, joins, p, cycles, paths, truncated);
-            used.remove(&next.part);
+            used.insert(nodes[next].part);
+            walk(start, stack, used, nodes, succ, pred, p, budget, cycles, paths, truncated);
+            used.remove(&nodes[next].part);
             stack.pop();
+            if *budget == 0 {
+                break;
+            }
         }
     } else {
         // At the cap, but something could still have followed.
-        extended = nodes.iter().any(|&n| !used.contains(&n.part) && joins(last, n).is_some());
+        extended = succ[last].iter().any(|&n| !used.contains(&nodes[n].part));
         if extended {
             *truncated = true;
         }
     }
     // A product that can grow at either end is an intermediate, not a product. The
     // left-hand check keeps a path from being reported once for every suffix of it.
-    if !extended && !nodes.iter().any(|&n| !used.contains(&n.part) && joins(n, start).is_some()) {
-        paths.insert(canonical(stack, false));
+    if !extended && !pred[start].iter().any(|&n| !used.contains(&nodes[n].part)) {
+        paths.insert(canonical(&steps(stack), false));
     }
 }
 
@@ -353,10 +376,29 @@ mod tests {
     fn the_search_is_capped() {
         // Every end the same: every order of every part assembles.
         let parts: Vec<Part> = ["a", "b", "c", "d", "e", "f"].iter().map(|n| part(n, oh("AATT"), oh("AATT"))).collect();
-        let (out, truncated) = assemble(&parts, &Params { max_parts: 4, max_assemblies: 25 });
+        let (out, truncated) = assemble(&parts, &Params { max_parts: 4, max_assemblies: 25, ..Params::default() });
         assert!(truncated);
         assert!(out.len() <= 40, "{} products", out.len());
         assert!(out.iter().all(|a| a.parts.len() <= 4));
+    }
+
+    /// A combinatorial library records nothing — no walk closes inside `max_parts` and
+    /// no part ever dead-ends — so only the step budget stops the search. Without it
+    /// this explores 5^9 states per start and hangs the app.
+    #[test]
+    fn a_library_too_big_to_close_still_stops() {
+        let sites = ["AACC", "AAGG", "AATT", "ACCA", "AGGA", "ATTA", "CAAC", "CCAA", "CGGC", "GAAG", "GCCG", "TAAT"];
+        let oh_at = |k: usize| oh(sites[k]);
+        let mut parts = Vec::new();
+        for k in 0..12 {
+            for v in 0..5 {
+                parts.push(part(&format!("p{k}v{v}"), oh_at(k), oh_at((k + 1) % 12)));
+            }
+        }
+        let p = Params { max_steps: 20_000, ..Params::default() };
+        let (out, truncated) = assemble(&parts, &p);
+        assert!(truncated, "a search this size should say it was cut short");
+        assert!(out.len() <= p.max_assemblies, "{} products", out.len());
     }
 
     #[test]

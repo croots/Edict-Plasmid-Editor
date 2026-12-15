@@ -14,8 +14,12 @@ use crate::primers::{self, Binding, Primer};
 /// How far apart two binding sites may be and still give a product.
 pub const MAX_PRODUCT: usize = 50_000;
 
-/// Mismatches allowed outside the 3' end when looking for binding sites.
-pub const MAX_MISMATCHES: usize = 4;
+/// The most products [`pairs`] offers, shortest first.
+pub const MAX_PAIRS: usize = 200;
+
+/// How many candidates [`pairs`] will look at per product it offers, before it decides
+/// the document has too many primers for the question to make sense.
+const CANDIDATE_FACTOR: usize = 25;
 
 /// One product a primer pair gives.
 #[derive(Clone, Debug, PartialEq)]
@@ -32,51 +36,145 @@ pub struct Amplicon {
     pub warnings: Vec<String>,
 }
 
-impl Amplicon {
-    pub fn len(&self) -> usize {
-        self.seq.len()
+
+/// How long the product of one pair of binding sites would be, or `None` when the pair
+/// gives nothing: the primers face away from each other on a linear template, or their
+/// footprints overlap. On a circular template primers facing away amplify the long way
+/// round, so the span wraps the origin.
+///
+/// The length is not capped here — a pair can span a whole genome — so callers that
+/// build the product check it against [`MAX_PRODUCT`] and say so.
+pub fn product_span(n: usize, circular: bool, f: &Binding, f_len: usize, r: &Binding, r_len: usize) -> Option<usize> {
+    if n == 0 {
+        return None;
+    }
+    // The product runs from the forward primer's 5' base to the reverse primer's,
+    // which is the far end of its footprint. Either can be past the end of a circular
+    // template — an attached primer that spans the origin is recorded that way — so
+    // both come back inside it first.
+    let start = f.start % n;
+    let stop = match (r.start + r_len) % n {
+        0 => n, // the footprint ends exactly at the origin, not before it starts
+        s => s,
+    };
+    let span = if stop > start {
+        stop - start
+    } else if circular {
+        stop + n - start
+    } else {
+        return None; // the primers face away from each other
+    };
+    // Both footprints have to fit inside the span, end to end, for there to be a
+    // product: primers that overlap each other prime nothing.
+    if span == 0 || span < f_len + r_len {
+        return None;
+    }
+    Some(span)
+}
+
+/// The product one pair of binding sites gives, or `None` when the pair gives nothing
+/// or the product would be longer than [`MAX_PRODUCT`].
+pub fn product(seq: &[u8], circular: bool, features: &[Feature], fwd: &Primer, rev: &Primer, f: &Binding, r: &Binding) -> Option<Amplicon> {
+    let (fl, rl) = (fwd.binding.len(), rev.binding.len());
+    let span = product_span(seq.len(), circular, f, fl, r, rl)?;
+    if span > MAX_PRODUCT {
+        return None;
+    }
+    Some(assemble_product(seq, circular, features, fwd, rev, f, r, f.start, span))
+}
+
+/// One product the primers already attached to a template could give.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pair {
+    /// Indices into the attached list the pair came from.
+    pub fwd: usize,
+    pub rev: usize,
+    /// Where the product starts on the template, and how long it is.
+    pub start: usize,
+    pub len: usize,
+    /// It runs through the origin of a circular template.
+    pub through_origin: bool,
+    /// It is longer than [`MAX_PRODUCT`], so it is offered only as a note.
+    pub too_long: bool,
+}
+
+/// Every product the primers attached to a template could give, shortest first.
+///
+/// This is what the cloning tools offer: a primer that is attached is already known to
+/// bind, and its strand says which end of a product it makes, so the pairs follow from
+/// the document rather than from the user naming a forward and a reverse primer.
+pub fn pairs(seq: &[u8], circular: bool, attached: &[primers::Attached]) -> Vec<Pair> {
+    let n = seq.len();
+    // One binding per attached primer, built once: a document can carry hundreds.
+    let bindings: Vec<Binding> = attached.iter().map(|a| binding_of(a, n)).collect();
+    let mut out: Vec<Pair> = Vec::new();
+    'outer: for (i, f) in attached.iter().enumerate() {
+        if !f.forward {
+            continue;
+        }
+        for (j, r) in attached.iter().enumerate() {
+            if r.forward {
+                continue;
+            }
+            let (fb, rb) = (&bindings[i], &bindings[j]);
+            let Some(len) = product_span(n, circular, fb, f.binding.len(), rb, r.binding.len()) else { continue };
+            out.push(Pair {
+                fwd: i,
+                rev: j,
+                start: fb.start,
+                len,
+                through_origin: circular && fb.start + len > n,
+                too_long: len > MAX_PRODUCT,
+            });
+            // Past this many the question is no longer "which product?": stop rather
+            // than walking the whole square of a heavily annotated genome.
+            if out.len() >= MAX_PAIRS * CANDIDATE_FACTOR {
+                break 'outer;
+            }
+        }
+    }
+    out.sort_by_key(|p| (p.len, p.start));
+    out.truncate(MAX_PAIRS);
+    out
+}
+
+/// The product one [`Pair`] gives, with the attached primers' tails along for the ride.
+pub fn amplify_pair(seq: &[u8], circular: bool, features: &[Feature], attached: &[primers::Attached], pair: &Pair) -> Option<Amplicon> {
+    let (f, r) = (attached.get(pair.fwd)?, attached.get(pair.rev)?);
+    let n = seq.len();
+    product(seq, circular, features, &primer_of(f), &primer_of(r), &binding_of(f, n), &binding_of(r, n))
+}
+
+/// The binding footprint of an attached primer, as a [`Binding`] of the stored primer's
+/// own length: that is what the product is built from, so the span has to be measured
+/// over the same bases. A footprint of a different length (the document was edited after
+/// the primer was attached, or the `primer_bind` came from another program) lines up by
+/// its 3' end, exactly as [`primers::attached`] reads its mismatches.
+fn binding_of(a: &primers::Attached, n: usize) -> Binding {
+    let bl = a.binding.len();
+    // A reverse primer's 3' end is already at `start`, so only a forward one moves.
+    let start = if a.forward && bl != a.len && n > 0 {
+        (a.start as i64 + a.len as i64 - bl as i64).rem_euclid(n as i64) as usize
+    } else {
+        a.start
+    };
+    Binding {
+        start,
+        forward: a.forward,
+        // Positions in the primer, which only the mismatch warning reads.
+        mismatches: (0..a.mismatches.len()).collect(),
     }
 }
 
-/// Every product `fwd` and `rev` give off the template, shortest first.
-///
-/// A pair that primes in several places gives several products; the caller shows them
-/// and lets the user pick. An empty result means the pair does not amplify: either a
-/// primer has no binding site, or they face the wrong way.
-pub fn amplify(seq: &[u8], circular: bool, features: &[Feature], fwd: &Primer, rev: &Primer) -> Vec<Amplicon> {
-    let n = seq.len();
-    let (fb, rb) = (fwd.binding.as_bytes(), rev.binding.as_bytes());
-    if n == 0 || fb.is_empty() || rb.is_empty() {
-        return Vec::new();
+/// An attached primer as a library primer, so it can be amplified with.
+fn primer_of(a: &primers::Attached) -> Primer {
+    Primer {
+        id: a.id.clone().unwrap_or_default(),
+        name: a.name.clone(),
+        tail: a.tail.clone(),
+        binding: a.binding.clone(),
+        notes: String::new(),
     }
-    let forward: Vec<Binding> = primers::find_bindings(seq, circular, fb, MAX_MISMATCHES).into_iter().filter(|b| b.forward).collect();
-    let reverse: Vec<Binding> = primers::find_bindings(seq, circular, rb, MAX_MISMATCHES).into_iter().filter(|b| !b.forward).collect();
-
-    let mut out: Vec<Amplicon> = Vec::new();
-    for f in &forward {
-        for r in &reverse {
-            // The product runs from the forward primer's 5' base to the reverse
-            // primer's, which is the far end of its footprint.
-            let start = f.start;
-            let stop = r.start + rb.len();
-            let span = if stop > start {
-                stop - start
-            } else if circular {
-                stop + n - start
-            } else {
-                continue; // the primers face away from each other
-            };
-            if span == 0 || span > MAX_PRODUCT {
-                continue;
-            }
-            if span < fb.len().max(rb.len()) {
-                continue; // the footprints overlap: no product
-            }
-            out.push(assemble_product(seq, circular, features, fwd, rev, f, r, start, span));
-        }
-    }
-    out.sort_by_key(|a| (a.len(), a.start));
-    out
 }
 
 /// The product of one pair of binding sites.
@@ -166,6 +264,31 @@ fn primer_feature(primer: &Primer, start: usize, end: usize, strand: i8, n: usiz
 mod tests {
     use super::*;
 
+    /// Mismatches allowed outside the 3' end when looking for binding sites.
+    const MAX_MISMATCHES: usize = 4;
+
+    /// Every product a primer pair gives off the template, shortest first: the pair
+    /// search the tests drive [`product`] with. The app pairs up primers that are
+    /// already attached to a document instead (see [`pairs`]).
+    fn amplify(seq: &[u8], circular: bool, features: &[Feature], fwd: &Primer, rev: &Primer) -> Vec<Amplicon> {
+        let (fb, rb) = (fwd.binding.as_bytes(), rev.binding.as_bytes());
+        if seq.is_empty() || fb.is_empty() || rb.is_empty() {
+            return Vec::new();
+        }
+        let forward = primers::find_bindings(seq, circular, fb, MAX_MISMATCHES);
+        let reverse = primers::find_bindings(seq, circular, rb, MAX_MISMATCHES);
+        let mut out: Vec<Amplicon> = Vec::new();
+        for f in forward.iter().filter(|b| b.forward) {
+            for r in reverse.iter().filter(|b| !b.forward) {
+                if let Some(a) = product(seq, circular, features, fwd, rev, f, r) {
+                    out.push(a);
+                }
+            }
+        }
+        out.sort_by_key(|a| (a.seq.len(), a.start));
+        out
+    }
+
     fn primer(name: &str, tail: &str, binding: &str) -> Primer {
         Primer { id: name.into(), name: name.into(), tail: tail.into(), binding: binding.into(), notes: String::new() }
     }
@@ -187,7 +310,7 @@ mod tests {
         let r = primer("r", "", &String::from_utf8(model::reverse_complement(rev_site)).unwrap());
         let out = amplify(&seq, false, &[], &f, &r);
         assert_eq!(out.len(), 1, "{out:?}");
-        assert_eq!(out[0].len(), seq.len());
+        assert_eq!(out[0].seq.len(), seq.len());
         assert_eq!(out[0].seq, seq);
         assert!(out[0].warnings.is_empty(), "{:?}", out[0].warnings);
     }
@@ -202,7 +325,7 @@ mod tests {
         let out = amplify(&seq, false, &[], &f, &r);
         assert_eq!(out.len(), 1);
         let p = &out[0];
-        assert_eq!(p.len(), seq.len() + 11 + 11);
+        assert_eq!(p.seq.len(), seq.len() + 11 + 11);
         assert!(p.seq.starts_with(b"GGTCTCAAATG"));
         assert!(p.seq.ends_with(&model::reverse_complement(b"GGTCTCATTAA")));
         // Both tails carry a BsaI site, so the product is cut at both ends.
@@ -234,7 +357,7 @@ mod tests {
         let out = amplify(&seq, true, &[], &f, &r);
         assert_eq!(out.len(), 1, "{out:?}");
         // Right round the plasmid: the two footprints and nothing in between.
-        assert_eq!(out[0].len(), 24);
+        assert_eq!(out[0].seq.len(), 24);
         assert!(out[0].warnings.iter().any(|w| w.contains("origin")));
     }
 
@@ -268,5 +391,138 @@ mod tests {
         // Shifted by the 4-base tail.
         assert_eq!(inside.segments, vec![(34, 64)]);
         assert!(p.features.iter().all(|f| f.label != "outside"), "a feature running past the product is dropped");
+    }
+    /// Attach a primer to a template, the way the Primers pane does. Exact sites only,
+    /// so these fixtures attach one feature per site and not the loose near-matches a
+    /// short primer finds in any short template.
+    fn attach(seq: &[u8], circular: bool, p: &Primer) -> Vec<Feature> {
+        let n = seq.len();
+        primers::find_bindings(seq, circular, p.binding.as_bytes(), 0)
+            .iter()
+            .map(|b| primers::feature(p, b, n))
+            .collect()
+    }
+
+    #[test]
+    fn attached_primers_pair_up_by_their_strands() {
+        let seq = template();
+        let f = primer("f", "", "ATGGCGAATTCG");
+        let rev_site = &seq[seq.len() - 12..];
+        let r = primer("r", "", &String::from_utf8(model::reverse_complement(rev_site)).unwrap());
+        let mut features = attach(&seq, false, &f);
+        features.extend(attach(&seq, false, &r));
+        let attached = primers::attached(&seq, false, &features);
+        assert_eq!(attached.len(), 2);
+        let found = pairs(&seq, false, &attached);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].len, seq.len());
+        assert!(!found[0].through_origin && !found[0].too_long);
+        let p = amplify_pair(&seq, false, &features, &attached, &found[0]).expect("product");
+        assert_eq!(p.seq, seq);
+    }
+
+    /// The bug this guards: on a circular template, primers that point away from each
+    /// other amplify the long way round, so the pair is offered however the user
+    /// attached them — the order they were picked in never decides it.
+    #[test]
+    fn outward_attached_primers_amplify_round_a_circle() {
+        let seq = template();
+        let n = seq.len();
+        // The forward primer sits at the far end, the reverse one at the start.
+        let f = primer("f", "", std::str::from_utf8(&seq[n - 12..]).unwrap());
+        let r = primer("r", "", &String::from_utf8(model::reverse_complement(&seq[..12])).unwrap());
+        let mut features = attach(&seq, true, &f);
+        features.extend(attach(&seq, true, &r));
+        let attached = primers::attached(&seq, true, &features);
+        let found = pairs(&seq, true, &attached);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].through_origin);
+        assert_eq!(found[0].len, 24, "the two footprints, joined through the origin");
+        let p = amplify_pair(&seq, true, &features, &attached, &found[0]).expect("product");
+        assert_eq!(p.seq.len(), 24);
+        assert!(p.warnings.iter().any(|w| w.contains("origin")), "{:?}", p.warnings);
+        // A linear template of the same bases gives nothing: there is no long way round.
+        assert!(pairs(&seq, false, &primers::attached(&seq, false, &features)).is_empty());
+    }
+
+    /// A reverse primer whose footprint crosses the origin is recorded as
+    /// `start + len > n`, which must not be read as a product longer than the plasmid.
+    #[test]
+    fn a_primer_over_the_origin_does_not_give_a_product_longer_than_the_circle() {
+        let seq = template();
+        let n = seq.len();
+        // Forward primer at the start, reverse primer straddling the origin just
+        // upstream of it: their footprints overlap, so there is no product.
+        let f = Binding { start: 0, forward: true, mismatches: Vec::new() };
+        let over = Binding { start: n - 6, forward: false, mismatches: Vec::new() };
+        assert_eq!(product_span(n, true, &f, 20, &over, 12), None);
+        // And the span of a pair that does work never passes the length of the circle.
+        let r = Binding { start: n - 12, forward: false, mismatches: Vec::new() };
+        assert_eq!(product_span(n, true, &f, 12, &r, 12), Some(n));
+    }
+
+    #[test]
+    fn primers_that_overlap_each_other_give_nothing() {
+        let n = 100;
+        let f = Binding { start: 10, forward: true, mismatches: Vec::new() };
+        let r = Binding { start: 15, forward: false, mismatches: Vec::new() };
+        // 20 bases of forward primer and 12 of reverse in a 27-base span: the reverse
+        // primer would be written over the forward one.
+        assert_eq!(product_span(n, false, &f, 20, &r, 12), None);
+        // Butted up end to end is the shortest pair that does work.
+        let r = Binding { start: 30, forward: false, mismatches: Vec::new() };
+        assert_eq!(product_span(n, false, &f, 20, &r, 12), Some(32));
+    }
+
+    /// A footprint that no longer matches the stored primer (the document was edited
+    /// after the primer was attached) lines up by its 3' end, and the offered length
+    /// is the length the product really comes out as.
+    #[test]
+    fn a_footprint_of_another_length_still_measures_the_product() {
+        let seq = template();
+        let n = seq.len();
+        let f = primer("f", "", std::str::from_utf8(&seq[..12]).unwrap());
+        let r = primer("r", "", &String::from_utf8(model::reverse_complement(&seq[n - 12..])).unwrap());
+        let mut features = attach(&seq, false, &f);
+        features.extend(attach(&seq, false, &r));
+        // Shrink the forward feature's footprint to 8 bases, 3' end unmoved.
+        features[0].segments = vec![(4, 12)];
+        let attached = primers::attached(&seq, false, &features);
+        let found = pairs(&seq, false, &attached);
+        assert_eq!(found.len(), 1, "{found:?}");
+        let p = amplify_pair(&seq, false, &features, &attached, &found[0]).expect("product");
+        assert_eq!(found[0].len, p.seq.len(), "the offered length is the product's own");
+        assert_eq!(p.seq.len(), seq.len());
+    }
+
+    /// Pseudorandom bases, so a long template holds no repeat for a primer to bind
+    /// a second time.
+    fn filler(len: usize) -> Vec<u8> {
+        let mut x: u64 = 0x2545_f491_4f6c_dd1d;
+        (0..len)
+            .map(|_| {
+                x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+                b"ACGT"[(x >> 33) as usize % 4]
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_pair_too_far_apart_is_offered_but_not_amplified() {
+        // A circle longer than the PCR limit, primed at each end: the only product
+        // the pair could give is the whole circle.
+        let seq = filler(MAX_PRODUCT + 500);
+        let n = seq.len();
+        let f = primer("f", "", std::str::from_utf8(&seq[..24]).unwrap());
+        let r = primer("r", "", &String::from_utf8(model::reverse_complement(&seq[n - 24..])).unwrap());
+        let mut features = attach(&seq, true, &f);
+        features.extend(attach(&seq, true, &r));
+        let attached = primers::attached(&seq, true, &features);
+        assert_eq!(attached.len(), 2, "each primer binds the circle once");
+        let found = pairs(&seq, true, &attached);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].len, n);
+        assert!(found[0].too_long, "{:?}", found[0]);
+        assert!(amplify_pair(&seq, true, &features, &attached, &found[0]).is_none());
     }
 }
