@@ -32,7 +32,7 @@ To install one, copy or symlink its folder into `~/.config/edict/plugins/`, then
 
 ```sh
 nix develop                     # Rust toolchain, Zig 0.17 (for libghostty-vt), GPUI's Vulkan/Wayland/X11/font libraries
-cargo run --release -- samples  # explorer root; optional second arg opens a file
+cargo run --release -- samples  # explorer root (default: the last folder open); optional second arg opens a file
 ```
 
 ## Repository

@@ -50,11 +50,12 @@ use gpui::{px, size, App, AppContext, Application, Bounds, TitlebarOptions, Wind
 use workspace::Workspace;
 
 fn main() {
-    // Usage: edict [folder] [file-to-open]
+    // Usage: edict [folder] [file-to-open]. Without a folder, reopen the last one.
     let mut args = std::env::args().skip(1);
     let root = args
         .next()
         .map(PathBuf::from)
+        .or_else(|| settings::Settings::load().last_folder.filter(|p| p.is_dir()))
         .unwrap_or_else(|| std::env::current_dir().expect("current dir"));
     let root = root.canonicalize().unwrap_or(root);
     let initial = args.next().map(PathBuf::from);

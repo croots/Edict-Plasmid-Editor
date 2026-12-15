@@ -266,6 +266,7 @@ impl Workspace {
         };
         crate::model::set_author(ws.settings.effective_author());
         settings::set_shared(ws.settings.clone());
+        ws.remember_folder(cx);
         ws.reload_themes();
         if let Some(entry) = ws.themes.iter().find(|t| t.id == ws.settings.theme) {
             theme::set(entry.theme());
@@ -449,7 +450,16 @@ impl Workspace {
         self.tree_edit = None;
         self.root = dir;
         self.update_title(window);
+        self.remember_folder(cx);
         cx.notify();
+    }
+
+    /// Save the explorer's folder so the next launch without one reopens it.
+    fn remember_folder(&mut self, cx: &mut Context<Self>) {
+        if self.settings.last_folder.as_ref() != Some(&self.root) {
+            self.settings.last_folder = Some(self.root.clone());
+            self.persist(cx);
+        }
     }
 
     fn update_title(&self, window: &mut Window) {
@@ -763,6 +773,8 @@ impl Workspace {
         self.settings.blast = shared.blast;
         self.settings.favorite_enzymes = shared.favorite_enzymes;
         self.settings.plugins = shared.plugins;
+        self.settings.primer = shared.primer;
+        self.settings.golden_gate_enzymes = shared.golden_gate_enzymes;
         settings::set_shared(self.settings.clone());
         if let Err(e) = self.settings.save() {
             self.set_notice(format!("Settings not saved: {e:#}"), cx);

@@ -33,11 +33,14 @@ pub struct Settings {
     /// Per plugin (by id): its settings' last values, and `env` when the user chose
     /// the Python environment. Saved as `plugin.<id>.<key> = value` lines.
     pub plugins: BTreeMap<String, BTreeMap<String, String>>,
+    /// The explorer's folder when Edict last had one open; launching without a
+    /// folder argument reopens it.
+    pub last_folder: Option<PathBuf>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { theme: DEFAULT_THEME_ID.into(), custom_theme_paths: Vec::new(), author: None, email: None, blast: BTreeMap::new(), primer: BTreeMap::new(), favorite_enzymes: None, golden_gate_enzymes: None, plugins: BTreeMap::new() }
+        Self { theme: DEFAULT_THEME_ID.into(), custom_theme_paths: Vec::new(), author: None, email: None, blast: BTreeMap::new(), primer: BTreeMap::new(), favorite_enzymes: None, golden_gate_enzymes: None, plugins: BTreeMap::new(), last_folder: None }
     }
 }
 
@@ -68,6 +71,7 @@ impl Settings {
                 "custom_theme" if !value.is_empty() => s.custom_theme_paths.push(PathBuf::from(value)),
                 "author" if !value.is_empty() => s.author = Some(value.to_string()),
                 "email" if !value.is_empty() => s.email = Some(value.to_string()),
+                "last_folder" if !value.is_empty() => s.last_folder = Some(PathBuf::from(value)),
                 "favorite_enzymes" => {
                     s.favorite_enzymes = Some(value.split(',').map(str::trim).filter(|v| !v.is_empty()).map(String::from).collect());
                 }
@@ -102,6 +106,9 @@ impl Settings {
         }
         if let Some(e) = &self.email {
             out.push_str(&format!("email = {e}\n"));
+        }
+        if let Some(p) = &self.last_folder {
+            out.push_str(&format!("last_folder = {}\n", p.display()));
         }
         if let Some(f) = &self.favorite_enzymes {
             out.push_str(&format!("favorite_enzymes = {}\n", f.join(", ")));
@@ -187,6 +194,7 @@ mod tests {
                 [("env".to_string(), "conda:esm".to_string()), ("chunk.size".to_string(), "64".to_string())].into(),
             )]
             .into(),
+            last_folder: Some("/home/me/cloning work".into()),
         };
         assert_eq!(Settings::parse(&s.serialize()), s);
     }
