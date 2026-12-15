@@ -38,9 +38,10 @@ pub struct Amplicon {
 
 
 /// How long the product of one pair of binding sites would be, or `None` when the pair
-/// gives nothing: the primers face away from each other on a linear template, or their
-/// footprints overlap. On a circular template primers facing away amplify the long way
-/// round, so the span wraps the origin.
+/// gives nothing: on a linear template the primers face away from each other, or their
+/// footprints overlap. A circular template has no such thing as facing away — the
+/// polymerase comes round the origin — so the only pair that gives nothing there is one
+/// whose span is shorter than the two primers even after a full turn.
 ///
 /// The length is not capped here — a pair can span a whole genome — so callers that
 /// build the product check it against [`MAX_PRODUCT`] and say so.
@@ -57,19 +58,21 @@ pub fn product_span(n: usize, circular: bool, f: &Binding, f_len: usize, r: &Bin
         0 => n, // the footprint ends exactly at the origin, not before it starts
         s => s,
     };
-    let span = if stop > start {
-        stop - start
-    } else if circular {
-        stop + n - start
-    } else {
-        return None; // the primers face away from each other
-    };
-    // Both footprints have to fit inside the span, end to end, for there to be a
-    // product: primers that overlap each other prime nothing.
-    if span == 0 || span < f_len + r_len {
-        return None;
+    // Both footprints have to fit inside the span, end to end, for it to be the
+    // product: a span they do not fit in is one the primers would have to overwrite
+    // each other to make.
+    let fits = |span: usize| (span > 0 && span >= f_len + r_len).then_some(span);
+    if !circular {
+        return if stop > start { fits(stop - start) } else { None };
     }
-    Some(span)
+    // Round the circle from one 5' end to the other. Zero means the primers are
+    // back to back, which amplifies the whole circle rather than nothing.
+    let short = if stop > start { stop - start } else { stop + n - start };
+    // If the primers do not fit in that span they are not facing each other at all:
+    // the reverse primer's 5' end lies inside the forward primer, so each one reads
+    // away from the other and right round the origin, and the bases between their
+    // 5' ends come out at both ends of the product.
+    fits(if short >= f_len + r_len { short } else { short + n })
 }
 
 /// The product one pair of binding sites gives, or `None` when the pair gives nothing
@@ -246,6 +249,12 @@ fn assemble_product(
     if circular && start + span > n {
         warnings.push("The product runs through the origin".into());
     }
+    // The primers read away from each other past one another's 5' ends, so the bases
+    // between those ends are copied by both and come out at both ends of the product.
+    if span > n {
+        let over = span - n;
+        warnings.push(format!("The primers overlap by {over} base{}, which the product repeats at both ends", if over == 1 { "" } else { "s" }));
+    }
     Amplicon { seq: seq_out, features: out_features, start, end: start + span, warnings }
 }
 
@@ -355,9 +364,12 @@ mod tests {
         let r = primer("r", "", &String::from_utf8(model::reverse_complement(rev_site)).unwrap());
         let f = primer("f", "", std::str::from_utf8(&seq[seq.len() - 12..]).unwrap());
         let out = amplify(&seq, true, &[], &f, &r);
-        assert_eq!(out.len(), 1, "{out:?}");
-        // Right round the plasmid: the two footprints and nothing in between.
+        // Right round the plasmid: the two footprints and nothing in between. The
+        // fixture is short enough that four mismatches find a second, spurious pair,
+        // which gives a longer product; the clean one comes first.
+        assert!(!out.is_empty(), "{out:?}");
         assert_eq!(out[0].seq.len(), 24);
+        assert!(out[0].warnings.iter().all(|w| !w.contains("mismatch")), "{:?}", out[0].warnings);
         assert!(out[0].warnings.iter().any(|w| w.contains("origin")));
     }
 
@@ -446,19 +458,71 @@ mod tests {
     }
 
     /// A reverse primer whose footprint crosses the origin is recorded as
-    /// `start + len > n`, which must not be read as a product longer than the plasmid.
+    /// `start + len > n`, which must not be read as a product longer than the plasmid
+    /// by any more than the primers themselves overlap.
     #[test]
-    fn a_primer_over_the_origin_does_not_give_a_product_longer_than_the_circle() {
+    fn a_primer_over_the_origin_gives_the_circle_plus_the_overlap() {
         let seq = template();
         let n = seq.len();
-        // Forward primer at the start, reverse primer straddling the origin just
-        // upstream of it: their footprints overlap, so there is no product.
+        // Forward primer at the start, reverse primer straddling the origin and
+        // reaching 6 bases into it: each reads away from the other, so the product is
+        // the whole circle with those 6 bases repeated at both ends.
         let f = Binding { start: 0, forward: true, mismatches: Vec::new() };
         let over = Binding { start: n - 6, forward: false, mismatches: Vec::new() };
-        assert_eq!(product_span(n, true, &f, 20, &over, 12), None);
-        // And the span of a pair that does work never passes the length of the circle.
+        assert_eq!(product_span(n, true, &f, 20, &over, 12), Some(n + 6));
+        // And the span of a pair that butts end to end is the circle exactly.
         let r = Binding { start: n - 12, forward: false, mismatches: Vec::new() };
         assert_eq!(product_span(n, true, &f, 12, &r, 12), Some(n));
+    }
+
+    /// The bug this guards: primers that read away from each other past one another's
+    /// 5' ends looked like a pair facing each other over a span too short to prime,
+    /// so a circular template gave no product where it should give the whole circle.
+    #[test]
+    fn outward_primers_that_overlap_amplify_the_whole_circle() {
+        let seq = filler(2_000);
+        let n = seq.len();
+        // The 5' ends overlap by 8 bases: the reverse primer's is 8 bases inside the
+        // forward primer's footprint, the way an around-the-horn pair is designed.
+        let f = primer("f", "", std::str::from_utf8(&seq[1000..1020]).unwrap());
+        let r = primer("r", "", &String::from_utf8(model::reverse_complement(&seq[988..1008])).unwrap());
+        let mut features = attach(&seq, true, &f);
+        features.extend(attach(&seq, true, &r));
+        let attached = primers::attached(&seq, true, &features);
+        assert_eq!(attached.len(), 2);
+        let found = pairs(&seq, true, &attached);
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].len, n + 8, "the circle plus the 8 bases both primers cover");
+        assert!(found[0].through_origin);
+        let p = amplify_pair(&seq, true, &features, &attached, &found[0]).expect("product");
+        assert_eq!(p.seq.len(), n + 8);
+        // The repeat is real: the product starts and ends with the same 8 bases.
+        assert_eq!(&p.seq[..8], &p.seq[n..]);
+        assert!(p.warnings.iter().any(|w| w.contains("overlap by 8 bases")), "{:?}", p.warnings);
+        // Linear, there is no way round: the primers would have to overwrite each other.
+        assert!(pairs(&seq, false, &primers::attached(&seq, false, &features)).is_empty());
+    }
+
+    /// Every pair of footprints on a circle, against the rule stated for
+    /// [`product_span`]: round the circle between the 5' ends, a full turn further
+    /// when the primers do not fit in that span.
+    #[test]
+    fn the_span_round_a_circle_is_the_distance_between_the_5_prime_ends() {
+        let n = 200usize;
+        let (fl, rl) = (20usize, 14usize);
+        for a in 0..n {
+            for b in 0..n {
+                let f = Binding { start: a, forward: true, mismatches: Vec::new() };
+                let r = Binding { start: b, forward: false, mismatches: Vec::new() };
+                let short = match (b + rl) % n {
+                    0 => n - a,
+                    s if s > a => s - a,
+                    s => s + n - a,
+                };
+                let want = if short >= fl + rl { short } else { short + n };
+                assert_eq!(product_span(n, true, &f, fl, &r, rl), Some(want), "f at {a}, r at {b}");
+            }
+        }
     }
 
     #[test]
@@ -525,4 +589,5 @@ mod tests {
         assert!(found[0].too_long, "{:?}", found[0]);
         assert!(amplify_pair(&seq, true, &features, &attached, &found[0]).is_none());
     }
+
 }
