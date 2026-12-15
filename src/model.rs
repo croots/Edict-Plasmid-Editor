@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context as _, Result};
-use gb_io::seq::{Feature as GbFeature, Location, Seq, Topology};
+use gb_io::seq::{After, Before, Feature as GbFeature, Location, Seq, Topology};
 use serde::{Deserialize, Serialize};
 
 use crate::locks::{self, Lock};
@@ -56,6 +56,30 @@ impl Feature {
         qs.extend(qualifiers.into_iter().map(|(k, v)| (k.to_string().into(), Some(v))));
         let source = segments_location(&segments, strand).map(|location| GbFeature { kind: kind.to_string().into(), location, qualifiers: qs });
         Feature { kind: kind.into(), label: label.into(), segments, strand, source }
+    }
+
+    /// Whether the sequence holds only part of the feature: it runs on past its first
+    /// or last base, which GenBank writes as `<` and `>`. A cut, a PCR primer or an
+    /// edit that takes the rest away leaves a feature this way.
+    pub fn cuts(&self) -> (bool, bool) {
+        self.source.as_ref().map(|s| location_cuts(&s.location)).unwrap_or((false, false))
+    }
+
+    /// Record that the feature is cut off at its first base, its last, or both, and put
+    /// its stored location in step with its segments. A feature with no GenBank
+    /// qualifiers and nothing cut off is left as it is, rather than given qualifiers it
+    /// has no need of.
+    pub fn set_cuts(&mut self, cuts: (bool, bool)) {
+        if cuts == (false, false) && self.source.is_none() {
+            return;
+        }
+        let Some(location) = segments_location_cut(&self.segments, self.strand, cuts) else {
+            self.source = None;
+            return;
+        };
+        if let Some(src) = self.gb_source() {
+            src.location = location;
+        }
     }
 
     /// The feature's GenBank qualifiers, made (with just its label) if it had none.
@@ -1343,13 +1367,48 @@ pub fn location_segments(loc: &Location) -> (Vec<(usize, usize)>, i8) {
 
 /// The inverse of [`location_segments`]: one range, or a join, complemented for -1.
 pub fn segments_location(segments: &[(usize, usize)], strand: i8) -> Option<Location> {
-    let mut ranges: Vec<Location> = segments.iter().map(|&(s, e)| Location::simple_range(s as i64, e as i64)).collect();
+    segments_location_cut(segments, strand, (false, false))
+}
+
+/// The same, with `cuts` saying that the feature runs on past its first or last base:
+/// the `<` and `>` of `<1..200`, which GenBank uses for a feature the sequence holds
+/// only part of. The markers go on the lowest and highest position, whichever strand
+/// the feature is read on, which is how GenBank writes `complement(<1..200)`.
+pub fn segments_location_cut(segments: &[(usize, usize)], strand: i8, cuts: (bool, bool)) -> Option<Location> {
+    let last = segments.len().checked_sub(1)?;
+    let mut ranges: Vec<Location> = segments
+        .iter()
+        .enumerate()
+        .map(|(i, &(s, e))| Location::Range((s as i64, Before(i == 0 && cuts.0)), (e as i64, After(i == last && cuts.1))))
+        .collect();
     let location = match ranges.len() {
         0 => return None,
         1 => ranges.pop().unwrap(),
         _ => Location::Join(ranges),
     };
     Some(if strand < 0 { Location::Complement(Box::new(location)) } else { location })
+}
+
+/// Whether `loc` is marked as running past its lowest or highest position.
+pub fn location_cuts(loc: &Location) -> (bool, bool) {
+    let mut ranges: Vec<(i64, bool, i64, bool)> = Vec::new();
+    collect_cuts(loc, &mut ranges);
+    let before = ranges.iter().min_by_key(|r| r.0).map(|r| r.1).unwrap_or(false);
+    let after = ranges.iter().max_by_key(|r| r.2).map(|r| r.3).unwrap_or(false);
+    (before, after)
+}
+
+fn collect_cuts(loc: &Location, out: &mut Vec<(i64, bool, i64, bool)>) {
+    match loc {
+        Location::Range((a, Before(b)), (c, After(d))) => out.push((*a, *b, *c, *d)),
+        Location::Complement(inner) => collect_cuts(inner, out),
+        Location::Join(parts) | Location::Order(parts) | Location::Bond(parts) | Location::OneOf(parts) => {
+            for p in parts {
+                collect_cuts(p, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The ranges of `loc` as (start, end, strand), in the order its own strand reads them.
@@ -1459,8 +1518,11 @@ fn hide_redundant_genes(features: &mut Vec<Feature>) {
 }
 
 fn to_gb_feature(f: &Feature) -> GbFeature {
-    // Documents never hold features without segments (edits drop emptied ones).
-    let location = segments_location(&f.segments, f.strand).unwrap_or_else(|| Location::simple_range(0, 0));
+    // Documents never hold features without segments (edits drop emptied ones). The
+    // location is rebuilt from them, so whatever says the feature is cut off at an end
+    // has to be carried over: `<` and `>` are the only part of a stored location the
+    // segments do not hold.
+    let location = segments_location_cut(&f.segments, f.strand, f.cuts()).unwrap_or_else(|| Location::simple_range(0, 0));
     match &f.source {
         Some(src) => GbFeature { location, ..src.clone() },
         None => GbFeature {
@@ -1863,6 +1925,41 @@ mod tests {
         assert_eq!(again.len(), 4364);
         assert_eq!(again.features.len(), d.features.len());
         assert_eq!(again.features.iter().map(|f| &f.segments).collect::<Vec<_>>(), d.features.iter().map(|f| &f.segments).collect::<Vec<_>>());
+    }
+
+    /// The bug this guards: a saved location is rebuilt from the feature's segments,
+    /// which know nothing of `<` and `>`, so a feature the file said it held only part
+    /// of came back out as a whole one.
+    #[test]
+    fn a_feature_cut_off_at_an_end_saves_and_opens_as_cut_off() {
+        let dir = std::env::temp_dir().join("edict-partial");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("partial.gb");
+        let mut d = Document::new_untitled(&path);
+        d.insert(0, b"ATGAAACCCGGGTTTTAG");
+        let mut cds = Feature::with_qualifiers("CDS", "gfp", vec![(0, 18)], -1, vec![]);
+        cds.set_cuts((true, false));
+        assert_eq!(cds.cuts(), (true, false));
+        d.add_feature(cds);
+        d.set_path(&path).unwrap();
+        d.save().unwrap();
+        // GenBank's own spelling of it, on the strand the feature is read from.
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("complement(<1..18)"), "{text}");
+        let again = Document::open(&path).unwrap();
+        let back = again.features.iter().find(|f| f.label == "gfp").expect("gfp");
+        assert_eq!(back.cuts(), (true, false));
+        assert_eq!(back.segments, vec![(0, 18)]);
+    }
+
+    #[test]
+    fn cut_markers_sit_on_the_outermost_bases_of_a_join() {
+        let loc = segments_location_cut(&[(0, 10), (20, 30)], 1, (true, true)).expect("location");
+        assert_eq!(location_cuts(&loc), (true, true));
+        // And on the other strand, where GenBank still marks the lowest and highest.
+        let flipped = segments_location_cut(&[(0, 10), (20, 30)], -1, (false, true)).expect("location");
+        assert_eq!(location_cuts(&flipped), (false, true));
+        assert_eq!(location_cuts(&segments_location(&[(0, 10)], 1).expect("location")), (false, false));
     }
 
     #[test]

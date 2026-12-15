@@ -396,6 +396,9 @@ pub fn fragment_features(features: &[Feature], n: usize, f: &Fragment) -> Vec<Fe
         .iter()
         .filter_map(|feat| {
             let mut segs: Vec<(usize, usize)> = Vec::with_capacity(feat.segments.len());
+            // Whether the cut took bases off the front or the back of the feature, so
+            // the fragment can say that it holds only part of it.
+            let (mut cut_front, mut cut_back) = (false, false);
             for &(s, e) in &feat.segments {
                 if e <= s {
                     continue;
@@ -409,6 +412,8 @@ pub fn fragment_features(features: &[Feature], n: usize, f: &Fragment) -> Vec<Fe
                 for k in [0, n] {
                     let (lo, hi) = ((s + k).max(from), (e + k).min(to));
                     if hi > lo {
+                        cut_front |= s + k < from;
+                        cut_back |= e + k > to;
                         segs.push((lo - from, hi - from));
                     }
                 }
@@ -425,7 +430,13 @@ pub fn fragment_features(features: &[Feature], n: usize, f: &Fragment) -> Vec<Fe
                     _ => merged.push(seg),
                 }
             }
-            (!merged.is_empty()).then(|| Feature { segments: merged, ..feat.clone() })
+            if merged.is_empty() {
+                return None;
+            }
+            let mut out = Feature { segments: merged, ..feat.clone() };
+            let (front, back) = feat.cuts();
+            out.set_cuts((front || cut_front, back || cut_back));
+            Some(out)
         })
         .collect()
 }
@@ -581,6 +592,11 @@ mod tests {
         let out = fragment_features(&features, 30, &frag);
         assert_eq!(out.len(), 1, "the CDS the fragment misses is still dropped");
         assert_eq!(out[0].segments, vec![(0, 14)]);
+        // And it says so: the fragment holds neither end of it.
+        assert_eq!(out[0].cuts(), (true, true));
+        // A feature the cut leaves alone is not marked.
+        let whole = Fragment { start: 0, len: 30, left: None, right: None, circular: false };
+        assert_eq!(fragment_features(&features, 30, &whole)[0].cuts(), (false, false));
     }
 
     #[test]

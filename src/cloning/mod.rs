@@ -143,15 +143,11 @@ pub fn flip_features(features: &[Feature], len: usize) -> Vec<Feature> {
             segments.sort_unstable();
             let strand = -f.strand;
             let mut out = Feature { kind: f.kind.clone(), label: f.label.clone(), segments, strand, source: f.source.clone() };
-            // The stored GenBank location has to follow, or a save would write the
-            // old span out again.
-            if let Some(location) = model::segments_location(&out.segments, strand) {
-                if let Some(src) = out.source.as_mut() {
-                    src.location = location;
-                }
-            } else {
-                out.source = None;
-            }
+            // The stored GenBank location has to follow, or a save would write the old
+            // span out again. An end cut off is still cut off, at the other end of the
+            // molecule now, so the `<` and `>` swap over with the bases.
+            let (front, back) = f.cuts();
+            out.set_cuts((back, front));
             out
         })
         .collect()
@@ -259,6 +255,13 @@ mod tests {
         assert_eq!(f.features[0].strand, -1);
         // And flipping twice is the identity.
         assert_eq!(f.flipped(), part);
+
+        // An end cut off is cut off at the other end once the part is turned round.
+        let mut cut = part.clone();
+        cut.features[0].set_cuts((true, false));
+        let f = cut.flipped();
+        assert_eq!(f.features[0].cuts(), (false, true));
+        assert_eq!(f.flipped().features[0].cuts(), (true, false));
     }
 
     #[test]

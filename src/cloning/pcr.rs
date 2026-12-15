@@ -213,6 +213,9 @@ fn assemble_product(
         .iter()
         .filter_map(|feat| {
             let mut segments: Vec<(usize, usize)> = Vec::with_capacity(feat.segments.len());
+            // Whether the primers left some of the feature behind at either end, so
+            // the product can say that it holds only part of it.
+            let (mut cut_front, mut cut_back) = (false, false);
             for &(s, e) in &feat.segments {
                 if e <= s {
                     continue;
@@ -226,6 +229,8 @@ fn assemble_product(
                 for k in [0, n] {
                     let (lo, hi) = ((s + k).max(start), (e + k).min(start + span));
                     if hi > lo {
+                        cut_front |= s + k < start;
+                        cut_back |= e + k > start + span;
                         segments.push((lo - start + offset, hi - start + offset));
                     }
                 }
@@ -243,13 +248,8 @@ fn assemble_product(
                 }
             }
             let mut out = Feature { segments: merged, ..feat.clone() };
-            if let Some(location) = model::segments_location(&out.segments, out.strand) {
-                if let Some(src) = out.source.as_mut() {
-                    src.location = location;
-                }
-            } else {
-                out.source = None;
-            }
+            let (front, back) = feat.cuts();
+            out.set_cuts((front || cut_front, back || cut_back));
             Some(out)
         })
         .collect();
@@ -447,6 +447,9 @@ mod tests {
         // From its own start to where the primer stopped copying, and no further.
         assert_eq!(kept.segments, vec![(20, n - 18)]);
         assert_eq!(kept.kind, "CDS");
+        // Its start is the CDS's own; its end is where the primer cut it off, which
+        // the product says in GenBank's own terms.
+        assert_eq!(kept.cuts(), (false, true));
     }
     /// Attach a primer to a template, the way the Primers pane does. Exact sites only,
     /// so these fixtures attach one feature per site and not the loose near-matches a

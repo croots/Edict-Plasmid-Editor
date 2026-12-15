@@ -214,6 +214,11 @@ struct SequenceFile {
     record: RecordMeta,
 }
 
+/// Whether a feature is whole, so that nothing is written for the common case.
+fn is_whole(cut: &[bool; 2]) -> bool {
+    !cut[0] && !cut[1]
+}
+
 #[derive(Serialize, Deserialize)]
 struct FeatureJson {
     #[serde(rename = "type")]
@@ -223,6 +228,11 @@ struct FeatureJson {
     strand: i8,
     /// Half-open, 0-based `[start, end)` pairs in order.
     segments: Vec<[usize; 2]>,
+    /// The sequence holds only part of the feature: it runs on past its first or its
+    /// last base. GenBank writes these as `<` and `>`; a file written before they were
+    /// kept has neither.
+    #[serde(default, skip_serializing_if = "is_whole")]
+    cut: [bool; 2],
     /// GenBank qualifiers in file order; `null` for valueless ones like `/pseudo`.
     #[serde(default)]
     qualifiers: Vec<(String, Option<String>)>,
@@ -486,9 +496,11 @@ fn to_json(r: &Seq) -> SequenceFile {
         .iter()
         .map(|f| {
             let (segments, strand) = model::location_segments(&f.location);
+            let (front, back) = model::location_cuts(&f.location);
             FeatureJson {
                 kind: f.kind.to_string(),
                 strand,
+                cut: [front, back],
                 segments: segments.into_iter().map(|(s, e)| [s, e]).collect(),
                 qualifiers: f.qualifiers.iter().map(|(k, v)| (k.to_string(), v.clone())).collect(),
             }
@@ -544,7 +556,7 @@ fn from_json(s: SequenceFile) -> Seq {
             let segs: Vec<_> = f.segments.iter().map(|&[a, b]| (a, b)).filter(|&(a, b)| a < b && b <= len).collect();
             Some(GbFeature {
                 kind: f.kind.into(),
-                location: model::segments_location(&segs, f.strand)?,
+                location: model::segments_location_cut(&segs, f.strand, (f.cut[0], f.cut[1]))?,
                 qualifiers: f.qualifiers.into_iter().map(|(k, v)| (k.into(), v)).collect(),
             })
         })
@@ -643,7 +655,35 @@ mod tests {
             assert_eq!(a.kind, b.kind);
             assert_eq!(a.qualifiers, b.qualifiers);
             assert_eq!(model::location_segments(&a.location), model::location_segments(&b.location));
+            assert_eq!(model::location_cuts(&a.location), model::location_cuts(&b.location));
         }
+    }
+
+    /// A feature the sequence holds only part of keeps its `<` and `>` through a
+    /// native save, which stores segments rather than GenBank locations.
+    #[test]
+    fn cut_off_features_survive_a_native_round_trip() {
+        let mut record = Seq::empty();
+        record.seq = b"ATGAAACCCGGGTTTTAG".to_vec();
+        record.features = vec![GbFeature {
+            kind: "CDS".into(),
+            location: model::segments_location_cut(&[(0, 18)], -1, (true, false)).unwrap(),
+            qualifiers: vec![("label".into(), Some("gfp".into()))],
+        }];
+        let bytes = write(BundleRef {
+            record: &record,
+            revision: 1,
+            locked: false,
+            history: &[],
+            saves: &[],
+            structures: &[],
+            runs: &[],
+            extras: &[],
+        })
+        .unwrap();
+        let back = read(&bytes).unwrap().record;
+        assert_eq!(model::location_cuts(&back.features[0].location), (true, false));
+        assert_eq!(model::location_segments(&back.features[0].location), (vec![(0, 18)], -1));
     }
 
     #[test]

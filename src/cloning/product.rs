@@ -66,13 +66,8 @@ pub fn build(parts: &[Part], assembly: &Assembly, mix: &[usize]) -> Product {
         right = oriented.right.clone();
         for mut f in oriented.features {
             f.segments = f.segments.iter().map(|&(s, e)| (s + at, e + at)).collect();
-            if let Some(location) = crate::model::segments_location(&f.segments, f.strand) {
-                if let Some(src) = f.source.as_mut() {
-                    src.location = location;
-                }
-            } else {
-                f.source = None;
-            }
+            // Only shifted along, so whatever the part said about its ends still holds.
+            f.set_cuts(f.cuts());
             features.push(f);
         }
         seq.extend_from_slice(&oriented.seq);
