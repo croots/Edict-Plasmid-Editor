@@ -67,6 +67,15 @@ A reference to what Edict does today and how the source is laid out. The [README
   - **Acting on it**: Apply accepted writes the accepted changes into the sequence as one undo step, each marked by a `variation` feature. Add as features records them without changing the bases. Export VCF… writes the calls. Consensus opens the sequence with the accepted changes as a new file.
   - **Compare** (two runs or more): one row per change called in any up-to-date run, with one column per run showing its allele fraction, "ref" where it has the reads and agrees, or "—" where it doesn't have enough. This is for picking a clean clone. Click a cell to open that run at that variant.
   - **Saved** in `.edna` files under `sequencing/` (see [the format](edna-format.md)): the reads and their alignments as BAM, the original traces, the aligned reference and the review state. Older versions of Edict keep these entries untouched.
+- **Tool views** (the **Tools ▾** button left of the tabs): a tab that belongs to a reaction rather than to one file, for work that doesn't live on a single sequence. A tool tab splits, docks and closes like a file's tab — its own pane always stays open — and the panes it opens beside itself (previews of a product, for one) follow the same rules. Plugins can offer tool views too: a plugin action with `on = "tool"` is listed in the menu with the plugin it comes from, though running one isn't wired up yet, so those entries don't open.
+- **Golden Gate Assembly** (Tools ▾ → Golden Gate Assembly): a one-pot type IIS reaction, worked out as you set it up.
+  - **Mix**: the enzymes that cut the inputs, picked from the full NEB list with a search box. BsaI to start with; the mix is remembered in settings (`golden_gate_enzymes`).
+  - **Input DNA**: Add DNA… (or drop files on the pane) opens any file Edict reads. Each input can be used whole, or **Amplify…** turns it into a PCR product first: pick a forward and a reverse primer from the primer registry, and the product carries their tails, so a type IIS site on a tail rides into the reaction. Mismatched bases, products that run through the origin and templates with several products are all reported. An input can be switched off without removing it.
+  - **Digest**: every input is cut by the mix, and each fragment becomes a part with the sticky ends the enzyme left. Blunt cuts and the outer ends of a linear input have no overhang and do not ligate here. An uncut circle goes in whole.
+  - **Products**: every way the parts ligate, by their overhangs, in either orientation. A circular product is **kept** by default and a linear one **discarded**, except that a product still carrying a site from the mix would be cut again, so it is discarded too. Each row shows the parts in order (`←` for a part used in reverse), the length, the topology and a note where there is one to make ("cut again by BsaI", "nothing ligated to it"). Flip any row's keep/discard at will.
+  - **Notes** call out what makes a design ambiguous: an overhang that appears on more than two ends, an overhang that reads the same on both strands (so parts can join either way round), ends with no overhang, an empty mix, and designs with too many products to list.
+  - **Previews**: a product opens in a pane beside the tool, drawn as a map, without being saved.
+  - **Creating files**: each kept product gets a suggested name you can type over; **Create N files** opens them as new untitled tabs, with the parts' features carried across and each join marked by a `misc_feature` naming its overhang ("Golden Gate junction ACGA"). They are in memory until you save them, like any new file.
 - **Locked regions** (separate from locking the whole sequence in Sequence Info): the bases a task is using stay locked until its results are dismissed, or until it fails or is cancelled. This keeps results from drifting out of step with the sequence.
   - Locked bases are tinted with a bar above them, and shown as a band on maps.
   - Typing, deleting, pasting, cutting, undo/redo and reverts that would change them are refused, with a note in the status bar.
@@ -89,11 +98,11 @@ A reference to what Edict does today and how the source is laid out. The [README
 | `src/layout.rs` | Pure wrapping and lane packing in base units. Unit-tested. |
 | `src/find.rs` | What Ctrl+F finds: bases on both strands, features by name, positions. Unit-tested. |
 | `src/editor.rs` | GPUI view: paints rows with `canvas`, hit-testing, keyboard. |
-| `src/panes.rs` | Per-tab split tree: leaves are the sequence view, a map, a 3D structure, a terminal or the sequence info, splits hold an axis and a ratio, the dividers drag to resize, and headers drag to move panes. |
+| `src/panes.rs` | Per-tab split tree: leaves are the sequence view (or a tool, for a tool tab), a map, a 3D structure, a terminal, the sequence info, the restriction, primers or sequencing panes, or a product preview, splits hold an axis and a ratio, the dividers drag to resize, and headers drag to move panes. |
 | `src/sbol.rs` | SBOL Visual glyphs: GenBank feature key → glyph, and each glyph's outline in a local box. Unit-tested. |
 | `src/map_layout.rs` | Pure placement of glyphs along a backbone, with lanes that wrap the origin on circular maps. Unit-tested. |
 | `src/map.rs` | GPUI map view: linear/circular projection, painting, labels, click and drag; `preview`, the same map drawn from a list of features (a plugin's result card uses it). |
-| `src/workspace.rs` | Explorer tree (its menus, inline naming and drag-to-move in `workspace/explorer.rs`), tab strip, active editor, hamburger menu, settings panel. |
+| `src/workspace.rs` | Explorer tree (its menus, inline naming and drag-to-move in `workspace/explorer.rs`), tab strip and the Tools ▾ menu beside it, active editor, hamburger menu, settings panel. |
 | `src/terminal.rs` | Terminal pane: pty and reader thread, libghostty-vt render state painted as a cell grid, key encoding, scrollback. Unit-tested. |
 | `src/sequence_info.rs` | Sequence Info pane: the topology and lock toggles, above the history list. |
 | `src/history.rs` | History list: the change log grouped by save, each save's net effect (found by replaying the log backwards), finding where an old change is in the current sequence, and the right-click reverts. Unit-tested. |
@@ -117,6 +126,9 @@ A reference to what Edict does today and how the source is laid out. The [README
 | `src/theme.rs` | Active theme (thread-local), base16 → UI color mapping, YAML scheme parser, bundled and custom theme loading. Unit-tested. |
 | `src/settings.rs` | Load and save the settings file. |
 | `src/primers.rs` | Primers, with no UI: the shared `primers.tsv` registry, the melting-temperature model (SantaLucia 1998 nearest-neighbour + salt correction, Primer3 defaults), binding-site search on both strands, Tm-targeted design, and the `primer_bind` features attached primers become. Unit-tested against primer3-py. |
+| `src/table.rs` | The table chrome the panes share: column widths, header and row, the check box and radio button. |
+| `src/cloning/` | Cloning reactions, with no UI: parts and digests (`mod.rs`), PCR products from the primer registry (`pcr.rs`), which parts ligate and in what orders (`golden_gate.rs`), and turning an assembly back into a sequence with its features and junction marks (`product.rs`). Unit-tested. |
+| `src/tools/` | Tool views: the registry behind the Tools ▾ menu, built-in and plugin (`mod.rs`), and the Golden Gate Assembly view — mix, inputs, PCR, products, previews and the files they become (`golden_gate.rs`). |
 | `src/primer_view.rs` | The Primers pane: the registry list (with file-only primers to adopt), the design detail (fields, stats, Tm, reaction conditions, polymerase profile), the binding-site and restriction-site previews, the document binding sites, and the detach-on-delete prompt. |
 | `themes/base16/` | The bundled schemes (MIT, tinted-theming/schemes). `build.rs` embeds every `.yaml` here into the binary, so to update them copy a newer `base16/` folder over this one. |
 | `vendor/xattr` | gpui 0.2.2 pulls in `xattr 0.2.3`, which no longer compiles against current `libc` (`ENOATTR`). This copy changes only that line to `ENODATA`, the same value on Linux. |
@@ -125,7 +137,7 @@ The font defaults to DejaVu Sans Mono (Menlo on macOS). Override it with `EDICT_
 
 ## Not done (next steps)
 
-Map zoom and pan, translations and ORFs, restriction sites, feature editing UI, the explorer's search box (GPUI needs a hand-built text input), multi-record files, alignments (the `.edna` format reserves `alignments/` and ties each one to a revision, so edits mark it stale), autoscroll while drag-selecting past the viewport edge.
+Map zoom and pan, translations and ORFs, feature editing UI, the explorer's search box (GPUI needs a hand-built text input), multi-record files, alignments (the `.edna` format reserves `alignments/` and ties each one to a revision, so edits mark it stale), autoscroll while drag-selecting past the viewport edge. Golden Gate: ligase-fidelity scoring of an overhang set (NEB's published data) and Gibson/HiFi assembly as a second tool; plugin tool views are listed but cannot run yet.
 
 BLAST: these parameters are what NCBI's web form and other clients send, but NCBI's URL API page doesn't list them, so treat them as unverified: `ENTREZ_QUERY` (organism limits), `EXCLUDE_MODELS`, `EXCLUDE_SEQ_UNCULT`, `LCASE_MASK`, `QUERY_GENETIC_CODE`/`GENETIC_CODE`, `JOB_TITLE`, the discontiguous-megablast `TEMPLATE_TYPE`/`TEMPLATE_LENGTH`, the `R` (repeats) filter letter, and polling with `FORMAT_OBJECT=SearchInfo`. Check them with a live search.
 

@@ -1,4 +1,4 @@
-# Writing an Edict plugin
+| `output` | yes (not for `on = "tool"`) | On a feature| `input` | yes (not for `on = "tool"`) | On a feature# Writing an Edict plugin
 
 A plugin is a Python script that adds an action to Edict, an item under
 right-click → **Plugins**. There are two kinds:
@@ -198,10 +198,10 @@ paper it should be cited with. The app shows them on the result card of every ru
 |---|---|---|
 | `id` | yes | Unique within the plugin, same characters as the plugin id. Sent to the plugin as `request.action`. |
 | `label` | yes | The menu item. End it with `…` if it opens a dialog (it always does). |
-| `on` | yes | Where it appears: `"feature"` (a feature's right-click menu) or `"region"` (every right-click menu, acting on the selection, or on the whole sequence when nothing is selected). |
+| `on` | yes | Where it appears: `"feature"` (a feature's right-click menu), `"region"` (every right-click menu, acting on the selection, or on the whole sequence when nothing is selected) or `"tool"` (the Tools ▾ menu beside the tabs, as a tool view of its own — see below). |
 | `kinds` | no | For `on = "feature"` only: feature kinds it's offered on, matched without regard to case: `["CDS", "ORF"]`. Leave it out to offer it on every feature. |
-| `input` | yes | On a feature: `"protein"`, the feature translated. (`"dna"` is accepted for future use, but the app doesn't offer such actions yet.) On a region: `"dna"`, the bases. |
-| `output` | yes | On a feature: `"structure"`. On a region: `"features"`. |
+| `input` | yes (not for `on = "tool"`) | On a feature: `"protein"`, the feature translated. (`"dna"` is accepted for future use, but the app doesn't offer such actions yet.) On a region: `"dna"`, the bases. |
+| `output` | yes (not for `on = "tool"`) | On a feature: `"structure"`. On a region: `"features"`. |
 | `description` | no | Free text. Not shown yet. |
 
 A plugin can have several actions. Each is its own menu item. Settings can be limited to
@@ -229,6 +229,18 @@ DNA depends on what was right-clicked:
 
 So a plugin that searches for features should let them cross the end of the bases only
 when `circular` is true.
+
+### Tool views (`on = "tool"`)
+
+An action with `on = "tool"` is listed in the **Tools ▾** menu beside the tabs rather than in
+a right-click menu, for work that does not belong to one sequence — an assembly across
+several files, a library design, a batch job. It takes no `input` and gives no `output`,
+and `kinds` does not apply; the manifest is rejected if any of the three is set.
+
+The menu lists these actions today, with the plugin they come from, but they cannot be
+opened yet: the app has no runner for a plugin-drawn tool view. The built-in Golden Gate
+Assembly tool shows what one looks like. Declare the action if you want to be ready;
+nothing else in the manifest changes.
 
 ## Settings
 

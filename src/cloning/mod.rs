@@ -25,15 +25,13 @@ pub enum Source {
     /// One fragment of a digest: the file it came from, the enzymes in the mix that
     /// cut it, and where the fragment starts in that file.
     Digest { stem: String, enzymes: Vec<usize>, start: usize },
-    /// A PCR product: the template, and the primers that made it.
-    Pcr { stem: String, fwd: String, rev: String },
 }
 
 impl Source {
     /// The file the part is ultimately made of.
     pub fn stem(&self) -> &str {
         match self {
-            Source::File { stem } | Source::Digest { stem, .. } | Source::Pcr { stem, .. } => stem,
+            Source::File { stem } | Source::Digest { stem, .. } => stem,
         }
     }
 }
@@ -57,10 +55,6 @@ pub struct Part {
 }
 
 impl Part {
-    pub fn len(&self) -> usize {
-        self.seq.len()
-    }
-
     /// The same part read from the other strand: its ends swap and its features turn
     /// round. A part is flipped when an assembly uses it in reverse.
     pub fn flipped(&self) -> Part {

@@ -168,15 +168,19 @@ pub struct Action {
     pub id: String,
     /// The menu item's text.
     pub label: String,
-    /// What it's offered on: "feature" (a feature's right-click menu) or "region"
-    /// (the selection's menu, or the whole sequence's when nothing is selected).
+    /// What it is offered on: "feature" (a feature's right-click menu), "region"
+    /// (the selection's menu, or the whole sequence's when nothing is selected), or
+    /// "tool" (a tool view of its own, from the Tools menu).
     pub on: String,
     /// Feature kinds it's offered for ("CDS", "ORF"); empty for every kind.
     #[serde(default)]
     pub kinds: Vec<String>,
-    /// What the plugin is given: "protein" (the feature translated) or "dna".
+    /// What the plugin is given: "protein" (the feature translated) or "dna". A tool
+    /// view is given nothing, so it leaves this out.
+    #[serde(default)]
     pub input: String,
     /// What it gives back: "structure" (on a feature) or "features" (on a region).
+    #[serde(default)]
     pub output: String,
     #[serde(default)]
     pub description: Option<String>,
@@ -191,6 +195,11 @@ impl Action {
     /// Offered on a region: the selection, or the whole sequence.
     pub fn on_region(&self) -> bool {
         self.on == "region"
+    }
+
+    /// Asks for a tool view of its own, with no document behind it.
+    pub fn on_tool(&self) -> bool {
+        self.on == "tool"
     }
 }
 
@@ -398,7 +407,15 @@ fn check(m: &Manifest) -> Result<()> {
                     bail!("action {}: kinds only applies to actions on a feature", a.id);
                 }
             }
-            other => bail!("action {}: on = {other:?} isn't supported (\"feature\" or \"region\")", a.id),
+            "tool" => {
+                if !a.input.is_empty() || !a.output.is_empty() {
+                    bail!("action {}: a tool view takes no input and gives no output, so leave both out", a.id);
+                }
+                if !a.kinds.is_empty() {
+                    bail!("action {}: kinds only applies to actions on a feature", a.id);
+                }
+            }
+            other => bail!("action {}: on = {other:?} isn't supported (\"feature\", \"region\" or \"tool\")", a.id),
         }
     }
     for c in &m.citations {
@@ -536,6 +553,21 @@ import sys
         assert!(parse(&region.replace("on = \"region\"", "on = \"selection\"")).is_err());
         // And a feature's action can't give features.
         assert!(parse(&GOOD.replace("output = \"structure\"", "output = \"features\"")).is_err());
+    }
+
+    #[test]
+    fn tool_actions() {
+        let tool = GOOD.replace(
+            "on = \"feature\"\n# kinds = [\"CDS\", \"ORF\"]\n# input = \"protein\"\n# output = \"structure\"",
+            "on = \"tool\"",
+        );
+        let m = parse(&tool).unwrap_or_else(|e| panic!("{e:#}"));
+        assert!(m.actions[0].on_tool());
+        assert!(!m.actions[0].on_region() && !m.actions[0].offered_for("CDS"));
+        // A tool view stands alone: nothing goes in, nothing comes back.
+        assert!(parse(&tool.replace("on = \"tool\"", "on = \"tool\"\n# input = \"dna\"")).is_err());
+        assert!(parse(&tool.replace("on = \"tool\"", "on = \"tool\"\n# output = \"features\"")).is_err());
+        assert!(parse(&tool.replace("on = \"tool\"", "on = \"tool\"\n# kinds = [\"CDS\"]")).is_err());
     }
 
     #[test]

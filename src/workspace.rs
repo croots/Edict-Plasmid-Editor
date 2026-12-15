@@ -20,6 +20,7 @@ use crate::settings::{self, Settings};
 use crate::tasks::{self, TaskStatus};
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{self, ThemeEntry, ThemeSource};
+use crate::tools;
 
 actions!(edict, [NewFile, OpenQueued, OpenFile, OpenFolder, Save, SaveAs, ExportAs, CloseTab, Find, FindNext, FindPrevious, OpenSettings, About, Dismiss, Quit, ToggleFullScreen]);
 
@@ -80,11 +81,14 @@ const SCHEMES_URL: &str = "https://github.com/tinted-theming/schemes";
 
 enum TabContent {
     Editor(Entity<SeqEditor>, Entity<PaneGroup>),
+    /// A tool view: no document of its own, but a pane group like a file's.
+    Tool(SharedString, Entity<PaneGroup>),
     Failed(SharedString),
 }
 
 struct Tab {
     /// Where the tab was opened from; an editor tab follows its document instead (Save As).
+    /// A tool tab has no file, so this is a name no path can collide with.
     path: PathBuf,
     content: TabContent,
 }
@@ -93,12 +97,15 @@ impl Tab {
     fn path(&self, cx: &App) -> PathBuf {
         match &self.content {
             TabContent::Editor(ed, _) => ed.read(cx).doc.path.clone(),
-            TabContent::Failed(_) => self.path.clone(),
+            TabContent::Tool(..) | TabContent::Failed(_) => self.path.clone(),
         }
     }
 
     fn title(&self, cx: &App) -> SharedString {
-        self.path(cx).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default().into()
+        match &self.content {
+            TabContent::Tool(title, _) => title.clone(),
+            _ => self.path(cx).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default().into(),
+        }
     }
 }
 
@@ -153,6 +160,8 @@ pub struct Workspace {
     theme_scroll: UniformListScrollHandle,
     /// A workspace-level problem (file dialog failed, settings not saved).
     notice: Option<SharedString>,
+    /// Whether the Tools menu left of the tab strip is showing.
+    tools_open: bool,
     /// Settings → Keys: the address sent to NCBI with BLAST searches.
     email_input: Entity<TextInput>,
     /// The task last shown in front, to notice when another comes forward.
@@ -250,6 +259,7 @@ impl Workspace {
             theme_filter: ThemeFilter::All,
             theme_scroll: UniformListScrollHandle::new(),
             notice: None,
+            tools_open: false,
             email_input,
             shown_task: None,
             _tasks,
@@ -323,6 +333,25 @@ impl Workspace {
         cx.observe(&editor, |_, _, cx| cx.notify()).detach(); // keep the tab's title and dirty dot current
         let panes = cx.new(|cx| PaneGroup::new(editor.clone(), cx));
         TabContent::Editor(editor, panes)
+    }
+
+    /// Open a tool in a tab of its own, or focus the one already open.
+    fn open_tool(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.tools_open = false;
+        let path = PathBuf::from(format!("tool:{id}"));
+        if let Some(ix) = self.tabs.iter().position(|t| matches!(&t.content, TabContent::Tool(..)) && t.path == path) {
+            self.activate(ix, window, cx);
+            return;
+        }
+        let Some(tool) = tools::open(id, cx) else {
+            self.notice = Some(format!("No tool called {id}").into());
+            cx.notify();
+            return;
+        };
+        let title = tool.tab_title();
+        let panes = cx.new(|cx| PaneGroup::for_tool(tool, cx));
+        self.tabs.push(Tab { path, content: TabContent::Tool(title, panes) });
+        self.activate(self.tabs.len() - 1, window, cx);
     }
 
     fn new_file(&mut self, _: &NewFile, window: &mut Window, cx: &mut Context<Self>) {
@@ -970,7 +999,7 @@ impl Workspace {
                 let active = self.active == Some(ix);
                 let dirty = match &tab.content {
                     TabContent::Editor(ed, _) => ed.read(cx).doc.dirty,
-                    TabContent::Failed(_) => false,
+                    TabContent::Tool(..) | TabContent::Failed(_) => false,
                 };
                 div()
                     .id(("tab", ix))
@@ -1005,6 +1034,88 @@ impl Workspace {
                     )
                     .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _, window, cx| this.close(ix, window, cx)))
                     .on_click(cx.listener(move |this, _, window, cx| this.activate(ix, window, cx)))
+            }))
+    }
+
+    /// The button left of the tabs that drops down the list of tools.
+    fn tools_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("tools-button")
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .gap_1()
+            .h(px(36.0))
+            .px_3()
+            .bg(theme::panel())
+            .border_b_1()
+            .border_r_1()
+            .border_color(theme::border())
+            .text_sm()
+            .cursor_pointer()
+            .when(self.tools_open, |d| d.bg(theme::hover()))
+            .hover(|s| s.bg(theme::hover()))
+            .child("Tools")
+            .child(div().text_xs().text_color(theme::muted_text()).child("▾"))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.tools_open = !this.tools_open;
+                cx.notify();
+            }))
+    }
+
+    /// The drop-down of tools, built from the registry each time it opens.
+    fn tools_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let entries = tools::available(cx);
+        div()
+            .id("tools-menu")
+            .absolute()
+            .top(px(36.0))
+            .left(px(0.0))
+            .w(px(320.0))
+            .py_1()
+            .flex()
+            .flex_col()
+            .bg(theme::editor_bg())
+            .border_1()
+            .border_color(theme::border())
+            .rounded_lg()
+            .shadow_lg()
+            .occlude()
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.tools_open = false;
+                cx.notify();
+            }))
+            .children(entries.into_iter().enumerate().map(|(ix, entry)| {
+                let openable = entry.openable();
+                let id = entry.id.clone();
+                let note = match &entry.source {
+                    tools::ToolSource::BuiltIn => entry.description.clone(),
+                    tools::ToolSource::Plugin { plugin, problem } => match problem {
+                        Some(p) => format!("{plugin}: {p}"),
+                        None => format!("{plugin}: plugin tools can't be opened yet"),
+                    },
+                };
+                div()
+                    .id(("tool", ix))
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .px_3()
+                    .py_1p5()
+                    .mx_1()
+                    .rounded_md()
+                    .when(openable, |d| d.cursor_pointer().hover(|s| s.bg(theme::hover())))
+                    .when(!openable, |d| d.text_color(theme::ruler()))
+                    .child(div().text_sm().child(entry.title.clone()))
+                    .child(div().text_xs().text_color(theme::muted_text()).child(note))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if !openable {
+                            return;
+                        }
+                        this.open_tool(&id, window, cx);
+                        cx.notify();
+                    }))
             }))
     }
 
@@ -1619,7 +1730,7 @@ impl Render for Workspace {
             m.foreground.and_then(|id| m.task(id)).map(|t| t.view.clone())
         };
         let body = match self.active.map(|a| &self.tabs[a].content) {
-            Some(TabContent::Editor(_, panes)) => div().size_full().child(panes.clone()),
+            Some(TabContent::Editor(_, panes)) | Some(TabContent::Tool(_, panes)) => div().size_full().child(panes.clone()),
             Some(TabContent::Failed(msg)) => div().p_4().text_color(theme::error()).child(msg.clone()),
             None => {
                 let k = |mac: &'static str, other: &'static str| if cfg!(target_os = "macos") { mac } else { other };
@@ -1676,7 +1787,16 @@ impl Render for Workspace {
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .child(self.tab_strip(cx))
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_row()
+                            .flex_none()
+                            .child(self.tools_button(cx))
+                            .child(div().flex_1().min_w_0().child(self.tab_strip(cx)))
+                            .when(self.tools_open, |d| d.child(self.tools_menu(cx))),
+                    )
                     .child(
                         div()
                             .flex_1()

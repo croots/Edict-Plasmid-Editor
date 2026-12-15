@@ -41,7 +41,6 @@ pub fn all() -> &'static [Enzyme] {
     })
 }
 
-#[cfg(test)]
 pub fn by_name(name: &str) -> Option<usize> {
     all().iter().position(|e| e.name.eq_ignore_ascii_case(name))
 }

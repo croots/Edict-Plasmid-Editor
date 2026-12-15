@@ -31,6 +31,7 @@ mod sequencing;
 mod settings;
 mod tasks;
 mod snapgene;
+mod table;
 mod dssp;
 mod structure;
 mod structure_render;
@@ -38,6 +39,7 @@ mod structure_view;
 mod terminal;
 mod text_input;
 mod theme;
+mod tools;
 mod workspace;
 
 use std::path::PathBuf;

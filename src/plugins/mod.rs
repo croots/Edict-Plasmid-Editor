@@ -122,6 +122,15 @@ pub fn actions_for(kind: &str, cx: &App) -> Vec<(Arc<Plugin>, Action)> {
         .collect()
 }
 
+/// The plugin actions that ask for a tool view of their own.
+pub fn tool_actions(cx: &App) -> Vec<(Arc<Plugin>, Action)> {
+    let Some(reg) = cx.try_global::<Registry>() else { return Vec::new() };
+    reg.plugins
+        .iter()
+        .flat_map(|p| p.manifest.actions.iter().filter(|a| a.on_tool()).map(move |a| (p.clone(), a.clone())))
+        .collect()
+}
+
 /// The plugin actions offered on a region (the selection, or the whole sequence).
 pub fn region_actions(cx: &App) -> Vec<(Arc<Plugin>, Action)> {
     let Some(reg) = cx.try_global::<Registry>() else { return Vec::new() };

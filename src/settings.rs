@@ -27,6 +27,9 @@ pub struct Settings {
     /// The Restriction pane's Favorites list, by enzyme name; None until first changed
     /// (the pane then offers a starter set).
     pub favorite_enzymes: Option<Vec<String>>,
+    /// The Golden Gate tool's enzyme mix, by enzyme name; None until first changed
+    /// (the tool then starts with BsaI).
+    pub golden_gate_enzymes: Option<Vec<String>>,
     /// Per plugin (by id): its settings' last values, and `env` when the user chose
     /// the Python environment. Saved as `plugin.<id>.<key> = value` lines.
     pub plugins: BTreeMap<String, BTreeMap<String, String>>,
@@ -34,7 +37,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { theme: DEFAULT_THEME_ID.into(), custom_theme_paths: Vec::new(), author: None, email: None, blast: BTreeMap::new(), primer: BTreeMap::new(), favorite_enzymes: None, plugins: BTreeMap::new() }
+        Self { theme: DEFAULT_THEME_ID.into(), custom_theme_paths: Vec::new(), author: None, email: None, blast: BTreeMap::new(), primer: BTreeMap::new(), favorite_enzymes: None, golden_gate_enzymes: None, plugins: BTreeMap::new() }
     }
 }
 
@@ -68,6 +71,9 @@ impl Settings {
                 "favorite_enzymes" => {
                     s.favorite_enzymes = Some(value.split(',').map(str::trim).filter(|v| !v.is_empty()).map(String::from).collect());
                 }
+                "golden_gate_enzymes" => {
+                    s.golden_gate_enzymes = Some(value.split(',').map(str::trim).filter(|v| !v.is_empty()).map(String::from).collect());
+                }
                 k if k.starts_with("blast.") && k.len() > "blast.".len() => {
                     s.blast.insert(k["blast.".len()..].to_string(), value.to_string());
                 }
@@ -99,6 +105,9 @@ impl Settings {
         }
         if let Some(f) = &self.favorite_enzymes {
             out.push_str(&format!("favorite_enzymes = {}\n", f.join(", ")));
+        }
+        if let Some(f) = &self.golden_gate_enzymes {
+            out.push_str(&format!("golden_gate_enzymes = {}\n", f.join(", ")));
         }
         for (k, v) in &self.blast {
             out.push_str(&format!("blast.{k} = {}\n", v.replace('\n', " ")));
@@ -172,6 +181,7 @@ mod tests {
             blast: [("program".to_string(), "blastx".to_string()), ("organism".to_string(), "Homo sapiens (taxid:9606)".to_string())].into(),
             primer: [("monovalent_mm".to_string(), "50".to_string()), ("oligo_nm".to_string(), "250".to_string())].into(),
             favorite_enzymes: Some(vec!["EcoRI".into(), "BsaI".into()]),
+            golden_gate_enzymes: Some(vec!["BsaI".into(), "BsmBI".into()]),
             plugins: [(
                 "esmfold2".to_string(),
                 [("env".to_string(), "conda:esm".to_string()), ("chunk.size".to_string(), "64".to_string())].into(),

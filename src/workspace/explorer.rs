@@ -466,6 +466,8 @@ impl Workspace {
                         });
                     }
                 }
+                // A tool tab has no file to follow.
+                TabContent::Tool(..) => {}
                 TabContent::Failed(_) => {
                     if let Some(new) = files::retarget(&tab.path, from, to) {
                         tab.path = new;
@@ -560,6 +562,7 @@ impl Workspace {
                 let doc = &ed.read(cx).doc;
                 !doc.dirty && doc.path.starts_with(path)
             }
+            TabContent::Tool(..) => false,
             TabContent::Failed(_) => t.path.starts_with(path),
         };
         let active_path = self.active.map(|a| self.tabs[a].path(cx));

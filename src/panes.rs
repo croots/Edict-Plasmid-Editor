@@ -4,6 +4,10 @@
 //! with the tab. The sequence editor lives in exactly one pane (it can't be closed);
 //! every other pane shows an SBOL map of the same document, or a 3D structure attached
 //! to it.
+//!
+//! A tool tab ([`crate::tools`]) has a pane group too, with the tool itself in place of
+//! the editor as the pane that cannot be closed, and previews of what the tool makes
+//! beside it.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -23,6 +27,7 @@ use crate::map::{DnaMap, MapMode};
 use crate::structure_view::StructureView;
 use crate::terminal::TerminalView;
 use crate::theme;
+use crate::tools::{ToolEvent, ToolPane};
 
 actions!(edict, [SplitRight, SplitDown, ClosePane]);
 
@@ -84,6 +89,17 @@ enum PaneView {
     Restriction(Entity<RestrictionView>),
     Primers(Entity<PrimerView>),
     Sequencing(Entity<SequencingView>),
+    /// A tool, in a tool tab. Like `Sequence`, it is the pane the tab is for.
+    Tool(ToolPane),
+    /// A map of something a tool made, which is not a document until it is saved.
+    Preview(SharedString, Entity<DnaMap>),
+}
+
+impl PaneView {
+    /// The pane a tab exists for, which cannot be closed or dropped.
+    fn anchor(&self) -> bool {
+        matches!(self, PaneView::Sequence | PaneView::Tool(_))
+    }
 }
 
 enum Node {
@@ -191,20 +207,28 @@ impl Node {
         }
     }
 
-    /// The pane holding the sequence editor.
-    fn sequence_leaf(&self) -> usize {
+    fn preview_leaf(&self) -> Option<(usize, Entity<DnaMap>)> {
+        match self {
+            Node::Leaf { id, view: PaneView::Preview(_, v) } => Some((*id, v.clone())),
+            Node::Leaf { .. } => None,
+            Node::Split { a, b, .. } => a.preview_leaf().or_else(|| b.preview_leaf()),
+        }
+    }
+
+    /// The pane holding the sequence editor, or the tool in a tool tab.
+    fn anchor_leaf(&self) -> usize {
         match self {
             Node::Leaf { id, .. } => *id,
             Node::Split { a, b, .. } => {
-                if a.has_sequence() { a.sequence_leaf() } else { b.sequence_leaf() }
+                if a.has_anchor() { a.anchor_leaf() } else { b.anchor_leaf() }
             }
         }
     }
 
-    fn has_sequence(&self) -> bool {
+    fn has_anchor(&self) -> bool {
         match self {
-            Node::Leaf { view, .. } => matches!(view, PaneView::Sequence),
-            Node::Split { a, b, .. } => a.has_sequence() || b.has_sequence(),
+            Node::Leaf { view, .. } => view.anchor(),
+            Node::Split { a, b, .. } => a.has_anchor() || b.has_anchor(),
         }
     }
 }
@@ -235,7 +259,8 @@ struct SplitMenu {
 }
 
 pub struct PaneGroup {
-    editor: Entity<SeqEditor>,
+    /// The document every pane shows; `None` in a tool tab, which has no document.
+    editor: Option<Entity<SeqEditor>>,
     root: Node,
     next_id: usize,
     /// The pane that split/close actions apply to: the last one clicked.
@@ -249,7 +274,7 @@ pub struct PaneGroup {
     /// Window bounds of the whole group, for placing the drag chip.
     root_bounds: Rc<Cell<Bounds<Pixels>>>,
     split_menu: Option<SplitMenu>,
-    _subscription: Subscription,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl PaneGroup {
@@ -259,9 +284,21 @@ impl PaneGroup {
             EditorEvent::OpenSequencing => this.open_sequencing(cx),
             EditorEvent::OpenPrimers(id) => this.open_primers(id.clone(), cx),
         });
+        Self::with(Some(editor), PaneView::Sequence, vec![subscription])
+    }
+
+    /// A tool tab's panes: the tool where the editor would be.
+    pub fn for_tool(tool: ToolPane, cx: &mut Context<Self>) -> Self {
+        let subscription = match &tool {
+            ToolPane::GoldenGate(v) => cx.subscribe(v, |this, _, ev: &ToolEvent, cx| this.on_tool_event(ev, cx)),
+        };
+        Self::with(None, PaneView::Tool(tool), vec![subscription])
+    }
+
+    fn with(editor: Option<Entity<SeqEditor>>, root: PaneView, subscriptions: Vec<Subscription>) -> Self {
         Self {
             editor,
-            root: Node::Leaf { id: 0, view: PaneView::Sequence },
+            root: Node::Leaf { id: 0, view: root },
             next_id: 1,
             active: 0,
             resizing: None,
@@ -269,19 +306,43 @@ impl PaneGroup {
             leaf_bounds: Rc::new(RefCell::new(HashMap::new())),
             root_bounds: Rc::new(Cell::new(Bounds::default())),
             split_menu: None,
-            _subscription: subscription,
+            _subscriptions: subscriptions,
         }
+    }
+
+    /// A tool asking for something: so far, a preview of what it has made.
+    fn on_tool_event(&mut self, ev: &ToolEvent, cx: &mut Context<Self>) {
+        let ToolEvent::Preview { title, seq, features, circular } = ev;
+        // A preview is a document nobody has saved, so it gets an editor of its own
+        // rather than borrowing one: the editor's caches are keyed on its version.
+        let path = std::path::PathBuf::from(format!("{title}.{}", crate::edna::EXTENSION));
+        let doc = crate::model::Document::from_parts(&path, seq, features.clone(), *circular);
+        let editor = cx.new(|cx| SeqEditor::new(doc, cx));
+        let mode = if *circular { MapMode::Circular } else { MapMode::Linear };
+        let map = cx.new(|cx| DnaMap::new(editor, mode, cx));
+        let view = PaneView::Preview(title.clone(), map);
+        // Reuse the preview pane if there is one, so previews don't pile up.
+        if let Some((leaf, _)) = self.root.preview_leaf() {
+            if let Some(slot) = self.root.leaf_mut(leaf) {
+                *slot = Node::Leaf { id: leaf, view };
+                self.active = leaf;
+                cx.notify();
+                return;
+            }
+        }
+        self.insert(self.root.anchor_leaf(), Axis::Row, view, cx);
     }
 
     fn split(&mut self, leaf: usize, axis: Axis, kind: NewPane, cx: &mut Context<Self>) {
         self.split_menu = None;
-        let editor = self.editor.clone();
+        // Every pane but a tool's and a preview's shows the tab's document.
+        let Some(editor) = self.editor.clone() else { return };
         let view = match kind {
             NewPane::Map => {
                 // Splitting a map keeps its mode; otherwise follow the topology.
                 let mode = match self.root.view(leaf) {
                     Some(PaneView::Map(m)) => m.read(cx).mode,
-                    _ if self.editor.read(cx).doc.circular => MapMode::Circular,
+                    _ if editor.read(cx).doc.circular => MapMode::Circular,
                     _ => MapMode::Linear,
                 };
                 PaneView::Map(cx.new(|cx| DnaMap::new(editor, mode, cx)))
@@ -294,7 +355,7 @@ impl PaneGroup {
                 v
             })),
             NewPane::Terminal => {
-                let doc_dir = self.editor.read(cx).doc.path.parent().map(|p| p.to_path_buf());
+                let doc_dir = editor.read(cx).doc.path.parent().map(|p| p.to_path_buf());
                 let cwd = doc_dir.filter(|p| p.is_dir()).or_else(|| std::env::current_dir().ok()).unwrap_or_default();
                 let term = cx.new(|cx| TerminalView::new(cwd, cx));
                 // Title changes from the shell show in the pane header.
@@ -306,6 +367,11 @@ impl PaneGroup {
             NewPane::Primers => PaneView::Primers(cx.new(|cx| PrimerView::new(editor, cx))),
             NewPane::Sequencing => PaneView::Sequencing(cx.new(|cx| SequencingView::new(editor, cx))),
         };
+        self.insert(leaf, axis, view, cx);
+    }
+
+    /// Put `view` in a new pane beside `leaf`, along `axis`.
+    fn insert(&mut self, leaf: usize, axis: Axis, view: PaneView, cx: &mut Context<Self>) {
         let (leaf_id, split_id) = (self.next_id, self.next_id + 1);
         self.next_id += 2;
         let Some(slot) = self.root.leaf_mut(leaf) else { return };
@@ -331,7 +397,7 @@ impl PaneGroup {
             cx.notify();
             return;
         }
-        let sequence = self.root.sequence_leaf();
+        let sequence = self.root.anchor_leaf();
         self.split(sequence, Axis::Row, NewPane::Structure(Some(id.to_string())), cx);
     }
 
@@ -342,7 +408,7 @@ impl PaneGroup {
             cx.notify();
             return;
         }
-        let sequence = self.root.sequence_leaf();
+        let sequence = self.root.anchor_leaf();
         self.split(sequence, Axis::Column, NewPane::Sequencing, cx);
     }
 
@@ -356,7 +422,7 @@ impl PaneGroup {
             cx.notify();
             return;
         }
-        let sequence = self.root.sequence_leaf();
+        let sequence = self.root.anchor_leaf();
         self.split(sequence, Axis::Row, NewPane::Primers, cx);
         if let (Some(id), Some((_, view))) = (id, self.root.primers_leaf()) {
             view.update(cx, |v, cx| v.show(&id, cx));
@@ -385,7 +451,8 @@ impl PaneGroup {
                 .child(label)
                 .on_click(cx.listener(move |this, _, _, cx| this.split(leaf, axis, kind.clone(), cx)))
         };
-        let doc = &self.editor.read(cx).doc;
+        let editor = self.editor.clone()?;
+        let doc = &editor.read(cx).doc;
         let structures: Vec<(String, String)> = doc.structures.iter().map(|s| (s.id.clone(), s.name.clone())).collect();
         let mut list = div()
             .id("split-menu")
@@ -424,7 +491,7 @@ impl PaneGroup {
     }
 
     fn close(&mut self, leaf: usize, cx: &mut Context<Self>) {
-        if matches!(self.root.view(leaf), Some(PaneView::Sequence) | None) {
+        if self.root.view(leaf).is_none_or(PaneView::anchor) {
             return;
         }
         if self.root.remove_leaf(leaf) {
@@ -648,6 +715,8 @@ impl PaneGroup {
             PaneView::Restriction(_) => "RESTRICTION".into(),
             PaneView::Primers(_) => "PRIMERS".into(),
             PaneView::Sequencing(_) => "SEQUENCING".into(),
+            PaneView::Tool(t) => t.title(),
+            PaneView::Preview(title, _) => format!("PREVIEW · {title}").into(),
         };
         let mut header = div()
             .id(("pane-header", id))
@@ -707,23 +776,27 @@ impl PaneGroup {
             );
         }
 
-        header = header
-            .child(div().flex_1())
-            .child(icon_button("split-right", "Split right… (Ctrl+\\ for a map)", split_icon(Axis::Row)).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.toggle_split_menu(id, Axis::Row, ev.position, cx);
-                }),
-            ))
-            .child(icon_button("split-down", "Split down… (Ctrl+Shift+\\ for a map)", split_icon(Axis::Column)).on_mouse_down(
-                MouseButton::Left,
-                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                    cx.stop_propagation();
-                    this.toggle_split_menu(id, Axis::Column, ev.position, cx);
-                }),
-            ));
-        if !matches!(view, PaneView::Sequence) {
+        header = header.child(div().flex_1());
+        // Splitting offers views of the tab's document, so a tool tab has nothing to
+        // offer: its own panes are the tool and whatever it chooses to show.
+        if self.editor.is_some() {
+            header = header
+                .child(icon_button("split-right", "Split right… (Ctrl+\\ for a map)", split_icon(Axis::Row)).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_split_menu(id, Axis::Row, ev.position, cx);
+                    }),
+                ))
+                .child(icon_button("split-down", "Split down… (Ctrl+Shift+\\ for a map)", split_icon(Axis::Column)).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.toggle_split_menu(id, Axis::Column, ev.position, cx);
+                    }),
+                ));
+        }
+        if !view.anchor() {
             header = header.child(
                 icon_button("close-pane", "Close pane (Ctrl+Shift+W)", div().text_sm().text_color(icon_color).child("×").into_any_element())
                     .on_click(cx.listener(move |this, _, _, cx| this.close(id, cx))),
@@ -731,7 +804,10 @@ impl PaneGroup {
         }
 
         let body: AnyElement = match view {
-            PaneView::Sequence => self.editor.clone().into_any_element(),
+            PaneView::Sequence => match self.editor.clone() {
+                Some(editor) => editor.into_any_element(),
+                None => div().into_any_element(),
+            },
             PaneView::Map(map) => map.clone().into_any_element(),
             PaneView::Structure(s) => s.clone().into_any_element(),
             PaneView::Terminal(t) => t.clone().into_any_element(),
@@ -739,6 +815,8 @@ impl PaneGroup {
             PaneView::Restriction(r) => r.clone().into_any_element(),
             PaneView::Primers(p) => p.clone().into_any_element(),
             PaneView::Sequencing(s) => s.clone().into_any_element(),
+            PaneView::Tool(t) => t.element(),
+            PaneView::Preview(_, map) => map.clone().into_any_element(),
         };
 
         let cell = self.leaf_bounds.clone();
@@ -807,6 +885,8 @@ impl Render for PaneGroup {
                 Some(PaneView::Restriction(_)) => "RESTRICTION",
                 Some(PaneView::Primers(_)) => "PRIMERS",
                 Some(PaneView::Sequencing(_)) => "SEQUENCING",
+                Some(PaneView::Tool(_)) => "TOOL",
+                Some(PaneView::Preview(_, _)) => "PREVIEW",
                 _ => "MAP",
             };
             let hint = match d.target.map(|t| t.1) {

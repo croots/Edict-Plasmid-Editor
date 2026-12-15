@@ -13,9 +13,10 @@ Edict is a plasmid editor built for researchers.
 - **Free and open to read.** The source is available, and Edict costs nothing for academic teaching and research.
 - **Local.** Everything runs on your machine. Your sequences stay in files you own, in formats other tools can read, and nothing is uploaded unless you ask for it (a BLAST search, say).
 - **Extensible.** If a bioinformatics job can run in Python, it can run inside Edict. A plugin is a single Python script. It declares its settings and the environment it needs (uv, venv, conda or nix), and Edict takes care of the form, the live log, cancelling, and putting the results back on the sequence. Think of it as ImageJ for DNA.
+- **Cloning in the app.** The Tools ▾ button beside the tabs opens a tool view, a tab that belongs to a reaction rather than to one file. **Golden Gate Assembly** takes a mix of type IIS enzymes and any number of inputs — whole files, or PCR products amplified with primers from the registry — digests them, works out every product the sticky ends allow, and lets you preview the circles it finds and save the ones you want.
 - **Fast and good-looking.** The UI is drawn on the GPU, so even a whole genome scrolls smoothly. It ships with hundreds of base16 themes, including Nord, Gruvbox and Solarized, and you can add your own.
 
-Edict is still in development. The aim is to make a first-class structure viewer, alignment tools and cloning tools part of the app itself. [docs/features.md](docs/features.md) lists what works today and what is next.
+Edict is still in development. The aim is to make a first-class structure viewer and alignment tools part of the app itself, alongside the cloning tools. [docs/features.md](docs/features.md) lists what works today and what is next.
 
 ## Plugins
 

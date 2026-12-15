@@ -12,6 +12,7 @@ use gpui::{
 use crate::editor::{editor_font, paint_text, thousands, SeqEditor};
 use crate::enzymes::{self, Fragment};
 use crate::settings;
+use crate::table::{check, col, table_header, table_row, Column};
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme;
 use crate::workspace::{queue_new_document, NewDocument};
@@ -510,14 +511,6 @@ impl RestrictionView {
 }
 
 /// A table's columns: a fixed width, or None to share what's left.
-trait Column: Copy {
-    fn width(self) -> Option<f32>;
-    /// Numbers, which line up on the right.
-    fn numeric(self) -> bool {
-        false
-    }
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Col {
     Check,
@@ -595,49 +588,6 @@ impl Column for FragCol {
     fn numeric(self) -> bool {
         matches!(self, FragCol::Size | FragCol::Position)
     }
-}
-
-/// A cell of column `c`: the same width in the header and every row.
-fn col(c: impl Column, d: gpui::Div) -> gpui::Div {
-    let d = match c.width() {
-        Some(w) => d.w(px(w)).flex_none(),
-        None => d.flex_1().min_w_0(),
-    };
-    d.overflow_hidden().whitespace_nowrap().text_ellipsis().when(c.numeric(), |d| d.text_right())
-}
-
-/// A table row. Full width: a uniform_list otherwise sizes each row to its content
-/// and the flexible columns end in different places.
-fn table_row() -> gpui::Div {
-    div().w_full().flex_none().px_2().flex().flex_row().items_center().gap_2()
-}
-
-fn table_header() -> gpui::Div {
-    table_row()
-        .py(px(3.0))
-        .text_xs()
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(theme::muted_text())
-        .border_b_1()
-        .border_color(theme::border())
-}
-
-/// A small tick box.
-fn check(on: bool) -> impl IntoElement {
-    div()
-        .w(px(12.0))
-        .h(px(12.0))
-        .flex_none()
-        .rounded_sm()
-        .border_1()
-        .border_color(if on { theme::accent() } else { theme::muted_text() })
-        .when(on, |d| d.bg(theme::accent()))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(9.0))
-        .text_color(theme::editor_bg())
-        .when(on, |d| d.child("✓"))
 }
 
 fn end_name(e: Option<&enzymes::End>) -> String {
