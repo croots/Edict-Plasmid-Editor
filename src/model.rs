@@ -30,7 +30,16 @@ pub struct Feature {
     pub source: Option<GbFeature>,
 }
 
+/// A valueless qualifier that keeps a feature off the plasmid map. It still shows in
+/// the sequence editor and feature lists, and saves with the file like any qualifier.
+pub const MAP_HIDDEN_QUALIFIER: &str = "map_hidden";
+
 impl Feature {
+    /// Whether the feature is left off the plasmid map.
+    pub fn hidden_on_map(&self) -> bool {
+        self.source.as_ref().is_some_and(|s| s.qualifiers.iter().any(|(k, _)| k == MAP_HIDDEN_QUALIFIER))
+    }
+
     /// The structure chains this feature encodes, from its `/structure="<id>:<chain>"`
     /// qualifiers: (structure id, chain id).
     pub fn structure_refs(&self) -> Vec<(String, String)> {

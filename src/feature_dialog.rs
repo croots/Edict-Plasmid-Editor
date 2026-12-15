@@ -87,6 +87,8 @@ pub struct FeatureDialog {
     kind: Entity<TextInput>,
     spans: Vec<Span>,
     strand: i8,
+    /// Drawn on the plasmid map; off writes the `/map_hidden` flag.
+    show_on_map: bool,
     qualifiers: Vec<QualifierRow>,
     error: Option<SharedString>,
     /// The sequence, for aligning structures to the feature.
@@ -164,6 +166,11 @@ impl FeatureDialog {
             let (_, value) = qualifiers.remove(i);
             this.name.update(cx, |input, cx| input.set_text(value.unwrap_or_default(), cx));
         }
+        // The map flag gets its own toggle.
+        if qualifiers.iter().any(|(k, _)| k == model::MAP_HIDDEN_QUALIFIER) {
+            this.show_on_map = false;
+            qualifiers.retain(|(k, _)| k != model::MAP_HIDDEN_QUALIFIER);
+        }
         for (k, v) in qualifiers {
             // Structure links get their own section.
             if k == STRUCTURE_QUALIFIER {
@@ -197,6 +204,7 @@ impl FeatureDialog {
             kind,
             spans: Vec::new(),
             strand,
+            show_on_map: true,
             qualifiers: Vec::new(),
             error: None,
             highlighted: 0,
@@ -345,6 +353,10 @@ impl FeatureDialog {
             if key.chars().any(char::is_whitespace) {
                 return Err(format!("Qualifier \"{key}\" can't contain spaces"));
             }
+            // The map toggle owns this flag.
+            if key == model::MAP_HIDDEN_QUALIFIER {
+                continue;
+            }
             if key == "transl_table" && value.trim().parse::<u8>().ok().and_then(crate::genetic_code::Code::get).is_none() {
                 let ids: Vec<String> = crate::genetic_code::CODES.iter().map(|c| c.id.to_string()).collect();
                 return Err(format!("/transl_table must be an NCBI genetic code: {}", ids.join(", ")));
@@ -354,6 +366,9 @@ impl FeatureDialog {
         }
         for (id, chain) in &self.refs {
             qualifiers.push((STRUCTURE_QUALIFIER.into(), Some(format!("{id}:{chain}"))));
+        }
+        if !self.show_on_map {
+            qualifiers.push((model::MAP_HIDDEN_QUALIFIER.into(), None));
         }
 
         let location = model::segments_location(&segments, self.strand).expect("at least one segment");
@@ -633,6 +648,26 @@ impl Render for FeatureDialog {
                 }))
         };
 
+        // A small flag in the title bar: whether the map draws this feature.
+        let shown = self.show_on_map;
+        let map_toggle = div()
+            .id("feature-map-toggle")
+            .flex_none()
+            .px_2()
+            .py(px(2.0))
+            .rounded_md()
+            .border_1()
+            .text_xs()
+            .cursor_pointer()
+            .when(shown, |d| d.border_color(theme::accent()).text_color(theme::accent()))
+            .when(!shown, |d| d.border_color(theme::border()).text_color(theme::muted_text()))
+            .hover(|s| s.bg(theme::hover()))
+            .child(if shown { "● Shown on map" } else { "○ Hidden from map" })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.show_on_map = !this.show_on_map;
+                cx.notify();
+            }));
+
         let title = if self.editing.is_some() { "Edit Feature" } else { "Create Feature" };
         let body = div()
             .id("feature-dialog-body")
@@ -779,7 +814,9 @@ impl Render for FeatureDialog {
                     .border_b_1()
                     .border_color(theme::border())
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-                    .child(hint(if self.circular { "circular sequence" } else { "linear sequence" })),
+                    .child(hint(if self.circular { "circular sequence" } else { "linear sequence" }))
+                    .child(div().flex_1())
+                    .child(map_toggle),
             )
             .child(body)
             .child(footer);

@@ -168,7 +168,7 @@ struct CutMark {
 const MAX_CUT_ROWS: usize = 4;
 
 fn glyph_for(f: &Feature) -> Option<Glyph> {
-    if Glyph::is_annotation(&f.kind) {
+    if Glyph::is_annotation(&f.kind) || f.hidden_on_map() {
         return None;
     }
     let class = f.source.as_ref().and_then(|s| s.qualifier_values("regulatory_class").next());
@@ -1103,6 +1103,15 @@ pub fn clip_to_region(segments: &[(usize, usize)], offset: usize, rlen: usize, l
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_features_get_no_glyph() {
+        let mut f = Feature::with_qualifiers("CDS", "lacZ", vec![(0, 300)], 1, vec![]);
+        assert!(glyph_for(&f).is_some());
+        f.gb_source().unwrap().qualifiers.push((crate::model::MAP_HIDDEN_QUALIFIER.into(), None));
+        assert!(f.hidden_on_map());
+        assert!(glyph_for(&f).is_none());
+    }
 
     #[test]
     fn features_are_clipped_to_the_region() {
