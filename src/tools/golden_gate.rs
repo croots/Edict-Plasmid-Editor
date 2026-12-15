@@ -2035,10 +2035,14 @@ fn name_piece(s: &str) -> String {
 /// carries, which is what tells two alternatives for one slot apart, and otherwise
 /// the file it came from.
 fn part_tag(part: &Part) -> String {
+    // The one the part is mostly made of, not merely the first: a fragment carries
+    // whatever the cut left of the feature next door too, and a few bases of a
+    // neighbour should not name the product.
     let named = |kinds: &[&str]| {
         part.features
             .iter()
-            .find(|f| kinds.contains(&f.kind.as_str()) && !f.label.trim().is_empty() && f.kind != primers::KIND)
+            .filter(|f| kinds.contains(&f.kind.as_str()) && !f.label.trim().is_empty() && f.kind != primers::KIND)
+            .min_by_key(|f| std::cmp::Reverse(f.segments.iter().map(|&(s, e)| e.saturating_sub(s)).sum::<usize>()))
             .map(|f| name_piece(&f.label))
             .filter(|s| !s.is_empty())
     };

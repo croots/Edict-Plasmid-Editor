@@ -214,17 +214,35 @@ fn assemble_product(
         .filter_map(|feat| {
             let mut segments: Vec<(usize, usize)> = Vec::with_capacity(feat.segments.len());
             for &(s, e) in &feat.segments {
-                let rel = (s + n - start) % n;
-                if e <= s || rel + (e - s) > span {
-                    return None;
+                if e <= s {
+                    continue;
                 }
-                segments.push((rel + offset, rel + (e - s) + offset));
+                // The product may run through the origin, so each segment is tried
+                // where it lies and one turn further on; whatever the primers copied
+                // is kept, cut off where they stop. A feature the product only holds
+                // part of is still worth having — a CDS whose stop codon the reverse
+                // primer replaced is the same CDS — so only one that falls outside
+                // the product altogether is dropped.
+                for k in [0, n] {
+                    let (lo, hi) = ((s + k).max(start), (e + k).min(start + span));
+                    if hi > lo {
+                        segments.push((lo - start + offset, hi - start + offset));
+                    }
+                }
             }
             if segments.is_empty() {
                 return None;
             }
             segments.sort_unstable();
-            let mut out = Feature { segments, ..feat.clone() };
+            segments.dedup();
+            let mut merged: Vec<(usize, usize)> = Vec::with_capacity(segments.len());
+            for seg in segments {
+                match merged.last_mut() {
+                    Some(last) if last.1 >= seg.0 => last.1 = last.1.max(seg.1),
+                    _ => merged.push(seg),
+                }
+            }
+            let mut out = Feature { segments: merged, ..feat.clone() };
             if let Some(location) = model::segments_location(&out.segments, out.strand) {
                 if let Some(src) = out.source.as_mut() {
                     src.location = location;
@@ -388,7 +406,7 @@ mod tests {
     }
 
     #[test]
-    fn features_inside_the_product_come_along() {
+    fn features_the_product_only_holds_part_of_come_along_cut_short() {
         let seq = template();
         let f = primer("f", "AAAA", "ATGGCGAATTCG");
         let rev_site = &seq[seq.len() - 12..];
@@ -402,7 +420,33 @@ mod tests {
         let inside = p.features.iter().find(|f| f.label == "inside").expect("inside");
         // Shifted by the 4-base tail.
         assert_eq!(inside.segments, vec![(34, 64)]);
-        assert!(p.features.iter().all(|f| f.label != "outside"), "a feature running past the product is dropped");
+        // A feature the primers copied only part of is kept, cut off where they stop:
+        // this is how a CDS whose stop codon the primers replaced stays a CDS.
+        let outside = p.features.iter().find(|f| f.label == "outside").expect("outside");
+        assert_eq!(outside.segments, vec![(4, 4 + seq.len())]);
+    }
+
+    /// The bug this guards: a CDS the reverse primer cuts into — a stop codon being
+    /// changed on the way through — was dropped from the product altogether, so the
+    /// tools that name a part after the feature it carries had nothing to go on.
+    #[test]
+    fn a_primer_landing_inside_a_feature_keeps_what_it_copied() {
+        let seq = template();
+        let n = seq.len();
+        let f = primer("f", "", "ATGGCGAATTCG");
+        // The reverse primer lands 10 bases inside a CDS that runs to the far end,
+        // with a tail replacing what it leaves behind.
+        let r = primer("r", "TAATAA", &String::from_utf8(model::reverse_complement(&seq[n - 30..n - 18])).unwrap());
+        let cds = vec![Feature::with_qualifiers("CDS", "gfp", vec![(20, n)], 1, vec![])];
+        // The fixture's filler repeats, so a mismatching primer also finds shorter,
+        // spurious sites; the clean product is the longest and comes last.
+        let out = amplify(&seq, false, &cds, &f, &r);
+        let p = out.last().expect("product");
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+        let kept = p.features.iter().find(|f| f.label == "gfp").expect("the CDS survives the primer");
+        // From its own start to where the primer stopped copying, and no further.
+        assert_eq!(kept.segments, vec![(20, n - 18)]);
+        assert_eq!(kept.kind, "CDS");
     }
     /// Attach a primer to a template, the way the Primers pane does. Exact sites only,
     /// so these fixtures attach one feature per site and not the loose near-matches a

@@ -388,23 +388,44 @@ pub fn fragment_features(features: &[Feature], n: usize, f: &Fragment) -> Vec<Fe
     if f.circular {
         return features.to_vec();
     }
+    if n == 0 {
+        return Vec::new();
+    }
+    let (from, to) = (f.start, f.start + f.len);
     features
         .iter()
         .filter_map(|feat| {
             let mut segs: Vec<(usize, usize)> = Vec::with_capacity(feat.segments.len());
             for &(s, e) in &feat.segments {
-                let rel = (s + n - f.start) % n;
-                if e <= s || rel + (e - s) > f.len {
-                    return None;
+                if e <= s {
+                    continue;
                 }
-                let seg = (rel, rel + (e - s));
-                match segs.last_mut() {
-                    Some(last) if last.1 == seg.0 => last.1 = seg.1,
-                    Some(last) if seg.1 == last.0 => last.0 = seg.0,
-                    _ => segs.push(seg),
+                // The fragment may run through the origin, so each segment is tried
+                // where it lies and one turn further on; whatever falls inside the
+                // fragment is kept, cut off at the ends the enzyme made. A feature
+                // the cut runs through is still worth having — a CDS whose stop codon
+                // was changed is the same CDS — so only one that misses the fragment
+                // altogether is dropped.
+                for k in [0, n] {
+                    let (lo, hi) = ((s + k).max(from), (e + k).min(to));
+                    if hi > lo {
+                        segs.push((lo - from, hi - from));
+                    }
                 }
             }
-            (!segs.is_empty()).then(|| Feature { segments: segs, ..feat.clone() })
+            segs.sort_unstable();
+            segs.dedup();
+            let mut merged: Vec<(usize, usize)> = Vec::with_capacity(segs.len());
+            for seg in segs {
+                match merged.last_mut() {
+                    // Pieces that meet are one piece: a feature held in two segments
+                    // either side of the origin comes out whole when the fragment
+                    // spans the origin too.
+                    Some(last) if last.1 >= seg.0 => last.1 = last.1.max(seg.1),
+                    _ => merged.push(seg),
+                }
+            }
+            (!merged.is_empty()).then(|| Feature { segments: merged, ..feat.clone() })
         })
         .collect()
 }
@@ -545,6 +566,21 @@ mod tests {
         let frag = Fragment { start: 25, len: 14, left: None, right: None, circular: false };
         let out = fragment_features(&features, 30, &frag);
         assert_eq!(out.iter().map(|f| f.segments.clone()).collect::<Vec<_>>(), vec![vec![(1, 7)], vec![(9, 13)]]);
+    }
+
+    /// The bug this guards: a feature the cut runs through was dropped from the
+    /// fragment outright, so a CDS trimmed by a base went missing from the part that
+    /// holds nearly all of it.
+    #[test]
+    fn a_feature_the_cut_runs_through_is_kept_as_far_as_it_goes() {
+        let f = |segs: Vec<(usize, usize)>| Feature { kind: "CDS".into(), label: "x".into(), segments: segs, strand: 1, source: None };
+        // A CDS from 5 to 25 and one from 28 round the origin to 3.
+        let features = vec![f(vec![(5, 25)]), f(vec![(28, 30), (0, 3)])];
+        // A fragment covering 10 through 24: both ends cut into the first CDS.
+        let frag = Fragment { start: 10, len: 14, left: None, right: None, circular: false };
+        let out = fragment_features(&features, 30, &frag);
+        assert_eq!(out.len(), 1, "the CDS the fragment misses is still dropped");
+        assert_eq!(out[0].segments, vec![(0, 14)]);
     }
 
     #[test]
