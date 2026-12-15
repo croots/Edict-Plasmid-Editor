@@ -41,6 +41,7 @@ mod text_input;
 mod theme;
 mod tools;
 mod workspace;
+mod zoom;
 
 use std::path::PathBuf;
 

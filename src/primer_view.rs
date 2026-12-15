@@ -4,9 +4,12 @@
 //! binds the open document, each with a button to attach or detach it.
 
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use gpui::{
-    canvas, div, fill, point, prelude::*, px, size, App, Bounds, Context, Entity, FontWeight, Hsla, Pixels,
-    SharedString, Subscription, Window,
+    canvas, div, fill, point, prelude::*, px, relative, size, App, Bounds, Context, Entity, FocusHandle, FontWeight, Hsla,
+    KeyDownEvent, Pixels, SharedString, Subscription, Window,
 };
 
 use crate::editor::{cut_colour, editor_font, paint_text, SeqEditor};
@@ -15,8 +18,12 @@ use crate::primers::{self, Attached, Conditions, Library, Polymerase, Primer};
 use crate::settings;
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme;
+use crate::zoom;
 
 const ROW_H: f32 = 30.0;
+/// Below this width (in unzoomed pixels) the library stacks above the editor
+/// instead of sitting beside it.
+const NARROW: f32 = 600.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EnzymeFilter {
@@ -60,6 +67,13 @@ pub struct PrimerView {
     enzymes: EnzymeFilter,
     /// A delete awaiting confirmation because the primer is attached: (id, count).
     pending_delete: Option<(String, usize)>,
+    /// The pane's zoom factor (1.0 = normal), snapped to whole steps; saved as
+    /// `primer.zoom`. `zoom_raw` accumulates fractional touchpad steps.
+    zoom: f32,
+    zoom_raw: f32,
+    focus: FocusHandle,
+    /// The pane width at the last layout, to choose side-by-side or stacked.
+    width: Rc<Cell<f32>>,
     _subs: Vec<Subscription>,
 }
 
@@ -68,6 +82,7 @@ impl PrimerView {
         let library = primers::library(cx);
         let cond = Conditions::from_settings(&settings::shared().primer);
         let poly = primers::polymerase_from_settings(&settings::shared().primer);
+        let zoom = settings::shared().primer.get("zoom").and_then(|v| v.trim().parse::<f32>().ok()).filter(|z| z.is_finite()).map_or(1.0, zoom::snap);
         let search = cx.new(|cx| TextInput::new("", "Search primers", cx));
         let name = cx.new(|cx| TextInput::new("", "Name", cx));
         let tail = cx.new(|cx| TextInput::new("", "5' tail (optional)", cx));
@@ -123,10 +138,89 @@ impl PrimerView {
             max_mm: 0,
             enzymes: EnzymeFilter::Shown,
             pending_delete: None,
+            zoom,
+            zoom_raw: zoom,
+            focus: cx.focus_handle(),
+            width: Rc::new(Cell::new(f32::INFINITY)),
             _subs: subs,
         };
         view.sync_inputs(cx);
         view
+    }
+
+    /// A length in unzoomed pixels, scaled by the pane's zoom.
+    fn z(&self, v: f32) -> Pixels {
+        px(v * self.zoom)
+    }
+
+    /// Zoom by `steps` (fractional from a touchpad); saved once the snapped factor moves.
+    fn zoom_by(&mut self, steps: f32, cx: &mut Context<Self>) {
+        self.zoom_raw = (self.zoom_raw + steps * zoom::STEP).clamp(zoom::MIN, zoom::MAX);
+        self.set_zoom(zoom::snap(self.zoom_raw), false, cx);
+    }
+
+    fn set_zoom(&mut self, z: f32, reset_raw: bool, cx: &mut Context<Self>) {
+        if reset_raw {
+            self.zoom_raw = z;
+        }
+        if (z - self.zoom).abs() < 1e-3 {
+            return;
+        }
+        self.zoom = z;
+        if let Err(e) = settings::update_shared(|s| {
+            s.primer.insert("zoom".into(), format!("{z:.1}"));
+        }) {
+            eprintln!("primer zoom not saved: {e:#}");
+        }
+        cx.notify();
+    }
+
+    /// Ctrl+= / Ctrl++ larger, Ctrl+- smaller, Ctrl+0 back to normal, as in the editor.
+    fn on_key(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let m = ev.keystroke.modifiers;
+        if !(m.control || m.platform) || m.alt {
+            return;
+        }
+        let z = match ev.keystroke.key.as_str() {
+            "=" | "+" => zoom::snap(self.zoom + zoom::STEP),
+            "-" | "_" => zoom::snap(self.zoom - zoom::STEP),
+            "0" => 1.0,
+            _ => return,
+        };
+        self.set_zoom(z, true, cx);
+        cx.stop_propagation();
+    }
+
+    /// The −, percentage (click to reset) and + zoom buttons.
+    fn render_zoom(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let btn = |id: &'static str, label: String| {
+            div()
+                .id(id)
+                .px_1()
+                .rounded_sm()
+                .cursor_pointer()
+                .text_xs()
+                .text_color(theme::muted_text())
+                .hover(|s| s.bg(theme::hover()).text_color(theme::text()))
+                .child(label)
+        };
+        div()
+            .flex()
+            .flex_row()
+            .flex_none()
+            .items_center()
+            .child(btn("primer-zoom-out", "−".into()).on_click(cx.listener(|this, _, _, cx| {
+                let z = zoom::snap(this.zoom - zoom::STEP);
+                this.set_zoom(z, true, cx);
+            })))
+            .child(
+                btn("primer-zoom-reset", format!("{:.0}%", self.zoom * 100.0))
+                    .on_click(cx.listener(|this, _, _, cx| this.set_zoom(1.0, true, cx))),
+            )
+            .child(btn("primer-zoom-in", "+".into()).on_click(cx.listener(|this, _, _, cx| {
+                let z = zoom::snap(this.zoom + zoom::STEP);
+                this.set_zoom(z, true, cx);
+            })))
     }
 
     /// Load the selected primer into the editing inputs (when the selection changed).
@@ -302,7 +396,7 @@ fn fmt(v: f64) -> String {
 }
 
 impl PrimerView {
-    fn render_library(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_library(&self, stacked: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.search.read(cx).text().trim().to_ascii_uppercase();
         let lib = self.library.read(cx);
         let (seq, circular, features) = {
@@ -331,7 +425,8 @@ impl PrimerView {
                     .items_center()
                     .gap_2()
                     .px_2()
-                    .h(px(ROW_H))
+                    .h(self.z(ROW_H))
+                    .flex_none()
                     .cursor_pointer()
                     .hover(|s| s.bg(theme::hover()))
                     .when(selected, |d| d.bg(theme::active()))
@@ -355,7 +450,7 @@ impl PrimerView {
                     .child(
                         div()
                             .flex_none()
-                            .w(px(52.0))
+                            .w(self.z(52.0))
                             .text_xs()
                             .text_right()
                             .text_color(theme::muted_text())
@@ -397,7 +492,8 @@ impl PrimerView {
                     .items_center()
                     .gap_2()
                     .px_2()
-                    .h(px(ROW_H))
+                    .h(self.z(ROW_H))
+                    .flex_none()
                     .child(
                         div()
                             .flex_1()
@@ -413,7 +509,7 @@ impl PrimerView {
                             .id(SharedString::from(format!("primer-adopt-{feat_ix}")))
                             .flex_none()
                             .px_2()
-                            .py(px(1.0))
+                            .py(self.z(1.0))
                             .rounded_md()
                             .text_xs()
                             .cursor_pointer()
@@ -426,13 +522,15 @@ impl PrimerView {
             })
             .collect();
 
+        // Beside the editor: a fixed column, but never more than 40% of the pane.
+        // Stacked above it: the full width and a share of the height.
         div()
             .flex()
             .flex_col()
-            .w(px(240.0))
             .flex_none()
-            .border_r_1()
             .border_color(theme::border())
+            .when(!stacked, |d| d.w(self.z(240.0)).max_w(relative(0.4)).border_r_1())
+            .when(stacked, |d| d.w_full().h(relative(0.35)).min_h(self.z(110.0)).border_b_1())
             .child(
                 div()
                     .flex()
@@ -448,20 +546,22 @@ impl PrimerView {
                         div()
                             .id("primer-new")
                             .px_2()
-                            .py(px(2.0))
+                            .py(self.z(2.0))
                             .rounded_md()
                             .cursor_pointer()
                             .bg(theme::accent())
                             .text_color(theme::editor_bg())
                             .child("New")
                             .on_click(cx.listener(|this, _, _, cx| this.new_primer(cx))),
-                    ),
+                    )
+                    .child(self.render_zoom(cx)),
             )
             .child(
                 div()
+                    .id("primer-list")
                     .flex_1()
                     .min_h_0()
-                    .overflow_hidden()
+                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .children(rows)
@@ -469,7 +569,7 @@ impl PrimerView {
                         d.child(
                             div()
                                 .px_2()
-                                .py(px(3.0))
+                                .py(self.z(3.0))
                                 .mt_1()
                                 .border_t_1()
                                 .border_color(theme::border())
@@ -491,7 +591,7 @@ impl PrimerView {
             .child(div().font(editor_font()).text_color(tint.unwrap_or_else(theme::text)).child(value))
     }
 
-    fn render_detail(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn render_detail(&self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let Some(primer) = self.selected.as_ref().and_then(|id| self.library.read(cx).get(id).cloned()) else {
             return div()
                 .flex_1()
@@ -502,6 +602,8 @@ impl PrimerView {
                 .child("Select a primer, or make a New one.")
                 .into_any_element();
         };
+        // One base in the strand previews, at the zoomed font size.
+        let cw = mono_char_width(BASE_FS * self.zoom, window);
         let binding = primer.binding.as_bytes();
         let full = primer.full();
         let tm_bind = primers::tm(binding, &self.cond);
@@ -524,7 +626,7 @@ impl PrimerView {
                 .flex()
                 .flex_col()
                 .gap_0p5()
-                .w(px(64.0))
+                .w(self.z(64.0))
                 .child(div().text_xs().text_color(theme::muted_text()).child(label.to_string()))
                 .child(input.clone())
         };
@@ -533,6 +635,7 @@ impl PrimerView {
             .id("primer-detail")
             .flex_1()
             .min_w_0()
+            .min_h_0()
             .flex()
             .flex_col()
             .gap_3()
@@ -550,7 +653,7 @@ impl PrimerView {
                         div()
                             .id("primer-delete")
                             .px_2()
-                            .py(px(2.0))
+                            .py(self.z(2.0))
                             .rounded_md()
                             .cursor_pointer()
                             .text_color(theme::error())
@@ -589,8 +692,8 @@ impl PrimerView {
                     .child(cond_field("dNTP", &self.dntp))
                     .child(cond_field("Oligo", &self.oligo)),
             )
-            .child(self.render_restriction(&primer, cx))
-            .child(self.render_bindings(&primer, cx))
+            .child(self.render_restriction(&primer, cw, cx))
+            .child(self.render_bindings(&primer, cw, cx))
             .into_any_element()
     }
 
@@ -602,7 +705,7 @@ impl PrimerView {
             div()
                 .id(id)
                 .px_2()
-                .py(px(2.0))
+                .py(self.z(2.0))
                 .rounded_md()
                 .cursor_pointer()
                 .border_1()
@@ -644,7 +747,7 @@ impl PrimerView {
             div()
                 .id(SharedString::from(format!("primer-poly-{}", p.key())))
                 .px_2()
-                .py(px(1.0))
+                .py(self.z(1.0))
                 .rounded_full()
                 .border_1()
                 .cursor_pointer()
@@ -698,7 +801,7 @@ impl PrimerView {
         (out, tail_len)
     }
 
-    fn render_restriction(&self, primer: &Primer, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_restriction(&self, primer: &Primer, cw: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let shown = self.editor.read(cx).shown_enzymes().to_vec();
         let (product, tail_len) = self.product_end(primer);
         let active = self.active_enzymes(&shown);
@@ -719,7 +822,7 @@ impl PrimerView {
             div()
                 .id(("primer-enz-filter", f as usize))
                 .px_2()
-                .py(px(1.0))
+                .py(self.z(1.0))
                 .rounded_full()
                 .border_1()
                 .cursor_pointer()
@@ -745,10 +848,11 @@ impl PrimerView {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .text_xs()
-                    .child(div().w(px(64.0)).flex_none().font_weight(FontWeight::SEMIBOLD).child(e.name))
+                    .child(div().w(self.z(64.0)).flex_none().font_weight(FontWeight::SEMIBOLD).child(e.name))
                     .child(div().flex_none().font(editor_font()).text_color(theme::muted_text()).child(e.specificity()))
                     .child(div().flex_1())
                     .child(div().flex_none().text_color(theme::muted_text()).child(cut_txt))
@@ -761,9 +865,11 @@ impl PrimerView {
         let preview = (!product.is_empty()).then(|| {
             let p = product.clone();
             let sv = sites.clone();
-            canvas(|_, _, _| (), move |bounds, _, window, cx| paint_preview(bounds, &p, tail_len, &sv, window, cx))
-                .w_full()
-                .h(px(74.0))
+            let zoom = self.zoom;
+            // The strands, or an enzyme label running past their end, whichever is wider.
+            let label_end = sites.iter().map(|s| (s.start as f32 + enzymes::all()[s.enzyme].name.len() as f32 * LABEL_FS / BASE_FS) * cw).fold(0.0, f32::max);
+            let w = 2.0 * PAD * zoom + (product.len() as f32 * cw).max(label_end);
+            h_scroll("primer-site-preview", canvas(|_, _, _| (), move |bounds, _, window, cx| paint_preview(bounds, &p, tail_len, &sv, zoom, cw, window, cx)).w(px(w)).h(self.z(74.0)))
         });
 
         div()
@@ -774,6 +880,7 @@ impl PrimerView {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("Restriction sites"))
@@ -798,9 +905,9 @@ impl PrimerView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .h(px(10.0))
-                .w(px(14.0))
-                .text_size(px(8.0))
+                .h(self.z(10.0))
+                .w(self.z(14.0))
+                .text_size(self.z(8.0))
                 .text_color(if enabled { theme::muted_text() } else { theme::border() })
                 .when(enabled, |d| {
                     d.cursor_pointer().hover(|s| s.bg(theme::hover()).text_color(theme::text())).on_click(cx.listener(move |this, _, _, cx| {
@@ -818,11 +925,11 @@ impl PrimerView {
             .border_color(theme::border())
             .rounded_md()
             .overflow_hidden()
-            .child(div().px(px(5.0)).min_w(px(16.0)).text_center().font(editor_font()).child(format!("{}", self.max_mm)))
+            .child(div().px(self.z(5.0)).min_w(self.z(16.0)).text_center().font(editor_font()).child(format!("{}", self.max_mm)))
             .child(div().flex().flex_col().border_l_1().border_color(theme::border()).child(tick(true, cx)).child(tick(false, cx)))
     }
 
-    fn render_bindings(&self, primer: &Primer, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_bindings(&self, primer: &Primer, cw: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let (seq, circular, features) = {
             let ed = self.editor.read(cx);
             ((*ed.doc.seq).clone(), ed.doc.circular, ed.doc.features.clone())
@@ -865,18 +972,22 @@ impl PrimerView {
                     })
                     .collect();
                 let mmset: std::collections::HashSet<usize> = b.mismatches.iter().copied().collect();
-                let preview = canvas(|_, _, _| (), move |bounds, _, window, cx| paint_binding(bounds, &top, &bottom, &mmset, window, cx))
-                    .w_full()
-                    .h(px(52.0));
+                let zoom = self.zoom;
+                let w = binding_width(l, zoom, cw);
+                let preview = h_scroll(
+                    ("primer-bind-preview", b.start * 2 + b.forward as usize),
+                    canvas(|_, _, _| (), move |bounds, _, window, cx| paint_binding(bounds, &top, &bottom, &mmset, zoom, cw, window, cx)).w(px(w)).h(self.z(52.0)),
+                );
 
                 let info = div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .text_xs()
-                    .child(div().w(px(16.0)).flex_none().font(editor_font()).child(arrow))
-                    .child(div().w(px(70.0)).flex_none().font(editor_font()).child(format!("{}", b.start + 1)))
+                    .child(div().w(self.z(16.0)).flex_none().font(editor_font()).child(arrow))
+                    .child(div().w(self.z(70.0)).flex_none().font(editor_font()).child(format!("{}", b.start + 1)))
                     .child(
                         div()
                             .flex_none()
@@ -891,7 +1002,7 @@ impl PrimerView {
                             div()
                                 .id(("primer-update", b.start * 2 + b.forward as usize))
                                 .px_2()
-                                .py(px(1.0))
+                                .py(self.z(1.0))
                                 .rounded_md()
                                 .cursor_pointer()
                                 .text_color(theme::accent())
@@ -912,7 +1023,7 @@ impl PrimerView {
                         Some(ix) => div()
                             .id(("primer-detach", b.start * 2 + b.forward as usize))
                             .px_2()
-                            .py(px(1.0))
+                            .py(self.z(1.0))
                             .rounded_md()
                             .cursor_pointer()
                             .border_1()
@@ -925,7 +1036,7 @@ impl PrimerView {
                         None => div()
                             .id(("primer-attach", b.start * 2 + b.forward as usize))
                             .px_2()
-                            .py(px(1.0))
+                            .py(self.z(1.0))
                             .rounded_md()
                             .cursor_pointer()
                             .bg(theme::accent())
@@ -949,6 +1060,7 @@ impl PrimerView {
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .child(div().font_weight(FontWeight::SEMIBOLD).child("Binding sites in this document"))
@@ -961,6 +1073,32 @@ impl PrimerView {
             })
             .child(div().flex().flex_col().gap_1().children(rows))
     }
+}
+
+/// Strand preview metrics at zoom 1: base font, enzyme/end label font, line
+/// height, and the inset from the strip's left edge.
+const BASE_FS: f32 = 13.0;
+const LABEL_FS: f32 = 9.5;
+const LINE_H: f32 = 17.0;
+const PAD: f32 = 8.0;
+
+/// A strip that scrolls sideways when its content (a strand preview drawn at full
+/// size) is wider than the pane. Only Shift+wheel or a sideways swipe scrolls it,
+/// so the ordinary wheel keeps scrolling the panel past it.
+fn h_scroll(id: impl Into<gpui::ElementId>, content: impl IntoElement) -> gpui::Stateful<gpui::Div> {
+    let mut d = div().id(id).w_full().flex_none().overflow_x_scroll().child(content);
+    d.style().restrict_scroll_to_axis = Some(true);
+    d
+}
+
+/// Left inset of a binding preview: room for the 5' label before the first base.
+fn binding_pad(zoom: f32, cw: f32) -> f32 {
+    (PAD * zoom).max(cw * 2.0)
+}
+
+/// Width of a binding preview for an `l`-base primer, 3' label included.
+fn binding_width(l: usize, zoom: f32, cw: f32) -> f32 {
+    binding_pad(zoom, cw) + l as f32 * cw + cw * 2.5 + PAD * zoom
 }
 
 /// Width of one monospace cell in the editor font at the given size. The font is
@@ -986,17 +1124,15 @@ fn mono_char_width(fs: f32, window: &mut Window) -> f32 {
 }
 
 /// Draw the primer product end double-stranded, box each restriction site and mark
-/// the top and bottom cut positions.
-fn paint_preview(bounds: Bounds<Pixels>, product: &[u8], tail_len: usize, sites: &[Site], window: &mut Window, cx: &mut App) {
-    let fs = 13.0;
-    let line_h = 17.0;
-    let pad = 8.0;
-    let x0 = f32::from(bounds.origin.x) + pad;
-    let label_y = f32::from(bounds.origin.y) + 2.0;
-    let y_top = label_y + 14.0;
+/// the top and bottom cut positions. `cw` is one base's width at this zoom.
+#[allow(clippy::too_many_arguments)]
+fn paint_preview(bounds: Bounds<Pixels>, product: &[u8], tail_len: usize, sites: &[Site], zoom: f32, cw: f32, window: &mut Window, cx: &mut App) {
+    let fs = BASE_FS * zoom;
+    let line_h = LINE_H * zoom;
+    let x0 = f32::from(bounds.origin.x) + PAD * zoom;
+    let label_y = f32::from(bounds.origin.y) + 2.0 * zoom;
+    let y_top = label_y + 14.0 * zoom;
     let y_bot = y_top + line_h;
-
-    let cw = mono_char_width(fs, window);
     let xof = |i: usize| x0 + i as f32 * cw;
 
     // Site boxes (behind the text).
@@ -1027,11 +1163,11 @@ fn paint_preview(bounds: Bounds<Pixels>, product: &[u8], tail_len: usize, sites:
     let cc = cut_colour();
     for s in sites {
         let e = enzymes::all()[s.enzyme].name;
-        paint_text(e.to_string(), xof(s.start), label_y, 9.5, 12.0, accent, window, cx);
+        paint_text(e.to_string(), xof(s.start), label_y, LABEL_FS * zoom, 12.0 * zoom, accent, window, cx);
         for c in &s.cuts {
             let xt = xof(c.top);
             let xb = xof(c.bottom);
-            let mid = (y_top + y_bot) / 2.0 + 2.0;
+            let mid = (y_top + y_bot) / 2.0 + 2.0 * zoom;
             // Top strand cut down to the midline, bottom strand cut up to it.
             window.paint_quad(fill(Bounds::new(point(px(xt - 0.5), px(y_top - 1.0)), size(px(1.0), px(mid - y_top + 1.0))), cc));
             window.paint_quad(fill(Bounds::new(point(px(xb - 0.5), px(mid)), size(px(1.0), px(y_bot + line_h - mid))), cc));
@@ -1044,22 +1180,20 @@ fn paint_preview(bounds: Bounds<Pixels>, product: &[u8], tail_len: usize, sites:
 
 /// Draw the primer binding region (top, 5'->3') over the template strand it anneals
 /// to (bottom), with mismatched columns boxed and coloured.
-fn paint_binding(bounds: Bounds<Pixels>, top: &[u8], bottom: &[u8], mismatches: &std::collections::HashSet<usize>, window: &mut Window, cx: &mut App) {
-    let fs = 13.0;
-    let line_h = 17.0;
-    let pad = 8.0;
-    let x0 = f32::from(bounds.origin.x) + pad;
-    let label_y = f32::from(bounds.origin.y) + 2.0;
-    let y_top = label_y + 14.0;
+#[allow(clippy::too_many_arguments)]
+fn paint_binding(bounds: Bounds<Pixels>, top: &[u8], bottom: &[u8], mismatches: &std::collections::HashSet<usize>, zoom: f32, cw: f32, window: &mut Window, cx: &mut App) {
+    let fs = BASE_FS * zoom;
+    let line_h = LINE_H * zoom;
+    let x0 = f32::from(bounds.origin.x) + binding_pad(zoom, cw);
+    let label_y = f32::from(bounds.origin.y) + 2.0 * zoom;
+    let y_top = label_y + 14.0 * zoom;
     let y_bot = y_top + line_h;
-
-    let cw = mono_char_width(fs, window);
     let xof = |i: usize| x0 + i as f32 * cw;
 
     // End labels: the primer's 5' and 3' ends, left to right.
     let muted = theme::muted_text();
-    paint_text("5'".into(), x0 - cw * 1.6, y_top, 9.5, line_h, muted, window, cx);
-    paint_text("3'".into(), xof(top.len()) + cw * 0.3, y_top, 9.5, line_h, muted, window, cx);
+    paint_text("5'".into(), x0 - cw * 1.6, y_top, LABEL_FS * zoom, line_h, muted, window, cx);
+    paint_text("3'".into(), xof(top.len()) + cw * 0.3, y_top, LABEL_FS * zoom, line_h, muted, window, cx);
 
     // Highlight mismatched columns behind the bases.
     let error = theme::error();
@@ -1078,27 +1212,60 @@ fn paint_binding(bounds: Bounds<Pixels>, top: &[u8], bottom: &[u8], mismatches: 
 }
 
 impl Render for PrimerView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_inputs(cx);
         let problem = self.library.read(cx).problem.clone();
-        div()
+        // Side by side when there is room for both at this zoom; else the library
+        // stacks above the editor. The width is measured at layout, and a frame that
+        // lands on the other side of the line re-renders.
+        let stacked = self.width.get() < NARROW * self.zoom;
+        let (width, me) = (self.width.clone(), cx.entity_id());
+        let zoom = self.zoom;
+        let measure = canvas(
+            move |bounds, _, cx| {
+                let w = f32::from(bounds.size.width);
+                if (w < NARROW * zoom) != stacked {
+                    cx.notify(me);
+                }
+                width.set(w);
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
+
+        let body = div()
             .flex()
-            .flex_col()
-            .size_full()
-            .bg(theme::editor_bg())
-            .text_color(theme::text())
-            .text_sm()
-            .children(problem.map(|p| {
-                div().px_2().py_1().bg(theme::error().opacity(0.15)).text_color(theme::error()).text_xs().child(p)
-            }))
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .flex_1()
-                    .min_h_0()
-                    .child(self.render_library(cx))
-                    .child(div().flex_1().min_w_0().min_h_0().overflow_hidden().child(self.render_detail(cx))),
-            )
+            .flex_1()
+            .min_h_0()
+            .when(stacked, |d| d.flex_col())
+            .when(!stacked, |d| d.flex_row())
+            .child(self.render_library(stacked, cx))
+            .child(div().flex_1().min_w_0().min_h_0().overflow_hidden().flex().flex_col().child(self.render_detail(window, cx)));
+
+        let me = cx.entity().downgrade();
+        zoom::zoomed(
+            self.zoom,
+            div()
+                .id("primers")
+                .key_context("Primers")
+                .track_focus(&self.focus)
+                .on_key_down(cx.listener(Self::on_key))
+                .relative()
+                .flex()
+                .flex_col()
+                .size_full()
+                .bg(theme::editor_bg())
+                .text_color(theme::text())
+                .text_sm()
+                .child(measure)
+                .children(problem.map(|p| {
+                    div().px_2().py_1().bg(theme::error().opacity(0.15)).text_color(theme::error()).text_xs().child(p)
+                }))
+                .child(body),
+        )
+        .on_zoom(move |steps, _, cx| {
+            me.update(cx, |this, cx| this.zoom_by(steps, cx)).ok();
+        })
     }
 }

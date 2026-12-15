@@ -7,7 +7,7 @@
 use std::ops::Range;
 
 use gpui::{
-    canvas, div, fill, point, prelude::*, px, size, Bounds, ClipboardItem, ContentMask, Context, CursorStyle,
+    canvas, div, fill, point, prelude::*, px, rems, size, Bounds, ClipboardItem, ContentMask, Context, CursorStyle,
     EventEmitter, FocusHandle, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, SharedString,
     ShapedLine, TextRun, Window,
 };
@@ -306,7 +306,8 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(|this, _, _, _| this.selecting = false))
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, _| this.selecting = false))
             .w_full()
-            .h(px(26.0))
+            // 26 px at the default rem, so the box grows with a zoomed pane.
+            .h(rems(1.625))
             .px_2()
             .rounded_sm()
             .border_1()
