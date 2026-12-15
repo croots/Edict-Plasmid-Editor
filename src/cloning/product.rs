@@ -21,6 +21,10 @@ pub struct Product {
     /// Enzymes in the mix that still recognise the product, so it is cut again rather
     /// than being what comes out of the reaction. Indices into [`crate::enzymes::all`].
     pub recut: Vec<usize>,
+    /// The sticky end left at each end of a linear product, `None` where that end is
+    /// blunt. Both are `None` for a circle, which has no ends at all.
+    pub left: Option<Overhang>,
+    pub right: Option<Overhang>,
 }
 
 impl Product {
@@ -46,11 +50,20 @@ pub fn build(parts: &[Part], assembly: &Assembly, mix: &[usize]) -> Product {
     let mut features: Vec<Feature> = Vec::new();
     let mut layout: Vec<(usize, bool, usize)> = Vec::new();
 
+    // The outer ends of a linear product: the first part's left and the last part's
+    // right, read the way the assembly uses them.
+    let mut left: Option<Overhang> = None;
+    let mut right: Option<Overhang> = None;
+
     for step in &assembly.parts {
         let part = &parts[step.part];
         let oriented = if step.flipped { part.flipped() } else { part.clone() };
         let at = seq.len();
         layout.push((step.part, step.flipped, at));
+        if layout.len() == 1 {
+            left = oriented.left.clone();
+        }
+        right = oriented.right.clone();
         for mut f in oriented.features {
             f.segments = f.segments.iter().map(|&(s, e)| (s + at, e + at)).collect();
             if let Some(location) = crate::model::segments_location(&f.segments, f.strand) {
@@ -88,7 +101,13 @@ pub fn build(parts: &[Part], assembly: &Assembly, mix: &[usize]) -> Product {
     }
     .recut_by(mix);
 
-    Product { seq, features, circular: assembly.circular, layout, recut }
+    // A circle is closed: its ends ligated to each other, so it has none left.
+    if assembly.circular {
+        left = None;
+        right = None;
+    }
+
+    Product { seq, features, circular: assembly.circular, layout, recut, left, right }
 }
 
 /// The feature marking one join, spanning the overhang that made it.
@@ -123,6 +142,9 @@ fn junction_feature(overhang: &Overhang, boundary: usize, n: usize, circular: bo
     ))
 }
 
+/// How much of one file's stem a suggested name keeps.
+const STEM_CHARS: usize = 12;
+
 /// A name for a product, from the parts it is made of: the two sources joined, or the
 /// first and the count beyond two.
 pub fn suggested_name(parts: &[Part], assembly: &Assembly) -> String {
@@ -133,11 +155,22 @@ pub fn suggested_name(parts: &[Part], assembly: &Assembly) -> String {
             stems.push(stem);
         }
     }
+    // File stems can be long, and the name goes in a text box the user then reads and
+    // edits, so each one is kept short enough to stay in it.
+    let short = |s: &str| -> String {
+        let mut out: String = s.chars().take(STEM_CHARS).collect();
+        if out.chars().count() < s.chars().count() {
+            while out.ends_with(['-', '_', '.', ' ']) {
+                out.pop();
+            }
+        }
+        out
+    };
     let base = match stems.len() {
         0 => "assembly".to_string(),
-        1 => stems[0].to_string(),
-        2 => format!("{}-{}", stems[0], stems[1]),
-        n => format!("{}-{}-parts", stems[0], n),
+        1 => short(stems[0]),
+        2 => format!("{}-{}", short(stems[0]), short(stems[1])),
+        n => format!("{}-{n}-parts", short(stems[0])),
     };
     if assembly.circular { base } else { format!("{base}-linear") }
 }
@@ -163,6 +196,29 @@ mod tests {
             right: Some(Overhang { bases: right.as_bytes().to_vec(), five_prime: true }),
             source: Source::File { stem: name.into() },
         }
+    }
+
+    /// A linear product keeps the outer ends of the parts at its two ends, and a
+    /// blunt one is reported as having no overhang. A circle has no ends at all.
+    #[test]
+    fn a_linear_product_reports_the_ends_it_is_left_with() {
+        let blunt = Part { left: None, ..part("v", "AATTGGGGGGGG", "AATT", "GGCC") };
+        let parts = vec![blunt, part("i", "GGCCTTTTTTTT", "GGCC", "TTAA")];
+        let (out, _) = crate::cloning::golden_gate::assemble(&parts, &Default::default());
+        let linear = out.iter().find(|a| !a.circular && a.parts.len() == 2).expect("a two-part linear product");
+        let product = build(&parts, linear, &[]);
+        assert!(!product.circular);
+        // The left end came off the first part, which was blunt; the right end is the
+        // last part's own overhang.
+        assert!(product.left.is_none(), "{:?}", product.left);
+        assert_eq!(product.right.as_ref().map(|o| o.bases.clone()), Some(b"TTAA".to_vec()));
+
+        // Closing the same parts into a circle leaves no ends to report.
+        let parts = vec![part("v", "AATTGGGGGGGG", "AATT", "GGCC"), part("i", "GGCCTTTTTTTT", "GGCC", "AATT")];
+        let (out, _) = crate::cloning::golden_gate::assemble(&parts, &Default::default());
+        let circle = out.iter().find(|a| a.circular).expect("a circular product");
+        let product = build(&parts, circle, &[]);
+        assert!(product.left.is_none() && product.right.is_none());
     }
 
     #[test]

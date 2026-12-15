@@ -150,6 +150,12 @@ pub fn assemble(parts: &[Part], p: &Params) -> (Vec<Assembly>, bool) {
     let order = |a: &Assembly, b: &Assembly| b.parts.len().cmp(&a.parts.len()).then_with(|| a.parts.cmp(&b.parts));
     circular.sort_by(order);
     straight.sort_by(order);
+    // A linear arrangement built only from parts that also close into a circle is an
+    // intermediate on the way to that circle, not something the reaction leaves: the
+    // ligase closes it. Listing those buries the real product in near-copies of
+    // itself. A linear product using a part no circle takes is still a product.
+    let in_circle: HashSet<usize> = circular.iter().flat_map(|a| a.parts.iter().map(|s| s.part)).collect();
+    straight.retain(|a| !a.parts.iter().all(|s| in_circle.contains(&s.part)));
     out.extend(circular);
     out.extend(straight);
     (out, truncated)
@@ -252,18 +258,208 @@ pub fn overhang_conflicts(parts: &[Part]) -> Vec<(Overhang, usize)> {
     out
 }
 
+
+/// Where each part sits in a design: which slot of the construct it fills.
+///
+/// A Golden Gate design is a chain of junctions round the finished plasmid. Parts
+/// that carry the same two junctions are alternatives for the same slot — swapping
+/// one for another is how a design gives a deliberate set of plasmids rather than an
+/// ambiguous one — and a part may span several slots at once.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Grouping {
+    /// The junctions in the order they occur round the construct, from the backbone's
+    /// right end to its left.
+    pub junctions: Vec<Overhang>,
+    /// Per part, the slots it fills, as an inclusive range of group numbers: `(1, 1)`
+    /// for the backbone, `(2, 2)` for a part in the first slot after it, `(2, 3)` for
+    /// one filling the first two. `None` for a part that fills no slot of this design.
+    pub groups: Vec<Option<(usize, usize)>>,
+    /// The part taken as group 1.
+    pub backbone: usize,
+}
+
+impl Grouping {
+    /// How many groups the design has, the backbone included.
+    pub fn count(&self) -> usize {
+        self.junctions.len()
+    }
+
+    /// Whether an overhang is one of the design's junctions, read from either strand.
+    /// Several parts sharing one is what a slot with alternatives looks like, not an
+    /// ambiguity.
+    pub fn is_junction(&self, o: &Overhang) -> bool {
+        let flipped = o.flipped();
+        self.junctions.iter().any(|j| j == o || *j == flipped)
+    }
+}
+
+/// A group range as it is written: "2", or "2–3" for a part that fills two slots.
+pub fn group_label(range: (usize, usize)) -> String {
+    if range.0 == range.1 {
+        range.0.to_string()
+    } else {
+        format!("{}–{}", range.0, range.1)
+    }
+}
+
+/// Work out the slots of the design `parts` describe, if they describe one.
+///
+/// The longest part with two sticky ends is taken as the backbone and becomes group 1;
+/// the junctions are then ordered by walking from its right end round to its left. The
+/// design has to pin that order down: if two parts subdivide the same space
+/// differently, or the junctions run in a cycle, there is no one order to report and
+/// this gives `None` — which is the ambiguity the caller should complain about.
+pub fn group(parts: &[Part]) -> Option<Grouping> {
+    let usable = |p: &Part| !p.circular && p.left.is_some() && p.right.is_some();
+    // The backbone: the longest part, the earliest of them if several tie.
+    let backbone = parts
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| usable(p))
+        .max_by_key(|(i, p)| (p.seq.len(), std::cmp::Reverse(*i)))
+        .map(|(i, _)| i)?;
+
+    let mut nodes: Vec<Overhang> = Vec::new();
+    let bb = &parts[backbone];
+    let start = node_id(&mut nodes, bb.right.as_ref()?);
+    let end = node_id(&mut nodes, bb.left.as_ref()?);
+
+    // Every other part, in both orientations: an edge from the junction it opens at
+    // to the one it closes at.
+    let mut edges: Vec<Edge> = Vec::new();
+    for (i, p) in parts.iter().enumerate() {
+        if i == backbone || !usable(p) {
+            continue;
+        }
+        for flipped in [false, true] {
+            let (left, right) = if flipped {
+                (p.right.as_ref().map(Overhang::flipped), p.left.as_ref().map(Overhang::flipped))
+            } else {
+                (p.left.clone(), p.right.clone())
+            };
+            let (Some(l), Some(r)) = (left, right) else { continue };
+            let from = node_id(&mut nodes, &l);
+            let to = node_id(&mut nodes, &r);
+            edges.push(Edge { from, to, part: i, flipped });
+        }
+    }
+
+    // Only the junctions that lie on a way round from the backbone's right end to its
+    // left are part of the design; anything else is a part that does not fit.
+    let n = nodes.len();
+    let out_of = |v: usize, edges: &[Edge]| -> Vec<usize> { edges.iter().filter(|e| e.from == v).map(|e| e.to).collect() };
+    let fwd = reach(start, n, |v| out_of(v, &edges));
+    let back = reach(end, n, |v| edges.iter().filter(|e| e.to == v).map(|e| e.from).collect());
+    if !fwd[end] {
+        return None; // the backbone's two ends are not joined by these parts
+    }
+    let on_path: Vec<bool> = (0..n).map(|v| fwd[v] && back[v]).collect();
+    let live: Vec<&Edge> = edges.iter().filter(|e| on_path[e.from] && on_path[e.to]).collect();
+
+    // Order the junctions. Kahn's algorithm, over the junctions on the way round.
+    let mut indegree = vec![0usize; n];
+    for e in &live {
+        indegree[e.to] += 1;
+    }
+    let mut ready: Vec<usize> = (0..n).filter(|&v| on_path[v] && indegree[v] == 0).collect();
+    let mut order: Vec<usize> = Vec::new();
+    while let Some(v) = ready.pop() {
+        order.push(v);
+        for e in live.iter().filter(|e| e.from == v) {
+            indegree[e.to] -= 1;
+            if indegree[e.to] == 0 {
+                ready.push(e.to);
+            }
+        }
+    }
+    if order.len() != on_path.iter().filter(|&&on| on).count() {
+        return None; // a cycle: an overhang in two places at once
+    }
+    if order.first() != Some(&start) || order.last() != Some(&end) {
+        return None;
+    }
+    // The order has to be the only one, or the slots are guesswork: that holds exactly
+    // when every neighbouring pair is joined by a part.
+    for w in order.windows(2) {
+        if !live.iter().any(|e| e.from == w[0] && e.to == w[1]) {
+            return None;
+        }
+    }
+
+    // Slot k runs from junction k-1 to junction k, and is group k + 1.
+    let mut pos = vec![usize::MAX; n];
+    for (k, &v) in order.iter().enumerate() {
+        pos[v] = k;
+    }
+    let mut groups: Vec<Option<(usize, usize)>> = vec![None; parts.len()];
+    groups[backbone] = Some((1, 1));
+    for e in &live {
+        let (a, b) = (pos[e.from], pos[e.to]);
+        if a >= b {
+            continue;
+        }
+        let range = (a + 2, b + 1);
+        // A part that fits both ways round is reported the way it reads forwards.
+        match groups[e.part] {
+            Some(had) if !e.flipped || had <= range => {}
+            _ => groups[e.part] = Some(range),
+        }
+    }
+    let junctions: Vec<Overhang> = order.iter().map(|&v| nodes[v].clone()).collect();
+    Some(Grouping { junctions, groups, backbone })
+}
+
+/// One part, one way round: the junction it opens at and the one it closes at.
+struct Edge {
+    from: usize,
+    to: usize,
+    part: usize,
+    flipped: bool,
+}
+
+/// The junction's number, giving it one if it is new.
+///
+/// A junction is its reading in the orientation the construct uses, not the pair of
+/// readings: two ends ligate when they read the same, so a part used back-to-front
+/// meets its neighbours at the complementary reading, which is a junction of its own.
+/// The backbone is taken forwards, and that pins down which reading each junction has.
+fn node_id(nodes: &mut Vec<Overhang>, o: &Overhang) -> usize {
+    match nodes.iter().position(|n| n == o) {
+        Some(i) => i,
+        None => {
+            nodes.push(o.clone());
+            nodes.len() - 1
+        }
+    }
+}
+
+/// Which of `n` nodes can be reached from `from`, itself included.
+fn reach(from: usize, n: usize, next: impl Fn(usize) -> Vec<usize>) -> Vec<bool> {
+    let mut seen = vec![false; n];
+    let mut stack = vec![from];
+    seen[from] = true;
+    while let Some(v) = stack.pop() {
+        for w in next(v) {
+            if !seen[w] {
+                seen[w] = true;
+                stack.push(w);
+            }
+        }
+    }
+    seen
+}
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::cloning::Source;
 
-    fn oh(bases: &str) -> Option<Overhang> {
+    pub(super) fn oh(bases: &str) -> Option<Overhang> {
         Some(Overhang { bases: bases.as_bytes().to_vec(), five_prime: true })
     }
 
     /// A part with the given ends; the sequence only has to be long enough to tell
     /// the parts apart.
-    fn part(name: &str, left: Option<Overhang>, right: Option<Overhang>) -> Part {
+    pub(super) fn part(name: &str, left: Option<Overhang>, right: Option<Overhang>) -> Part {
         let seq = format!("{}{}", name.repeat(8), "ACGT").into_bytes();
         Part {
             name: name.into(),
@@ -410,5 +606,97 @@ mod tests {
         ];
         let conflicts = overhang_conflicts(&parts);
         assert!(conflicts.iter().any(|(o, n)| o.bases == b"GGCC" && *n == 3), "{conflicts:?}");
+    }
+
+    /// Parts that close into a circle give that circle, not the open arrangements of
+    /// the same parts: those are intermediates the ligase closes, and listing them
+    /// buries the real product. A part no circle takes still gives a linear product.
+    #[test]
+    fn linear_intermediates_of_a_circle_are_not_products() {
+        let v = part("v", oh("AATG"), oh("GCTT"));
+        let i = part("i", oh("GCTT"), oh("AATG"));
+        let (out, _) = assemble(&[v.clone(), i.clone()], &Params::default());
+        assert!(out.iter().any(|a| a.circular && a.parts.len() == 2), "the circle is there: {:?}", named(&[v.clone(), i.clone()], &out));
+        assert!(
+            !out.iter().any(|a| !a.circular),
+            "no open versions of it: {:?}",
+            named(&[v.clone(), i.clone()], &out)
+        );
+
+        // A third part that joins one end but closes nothing stays a linear product.
+        let tail = part("t", oh("AATG"), oh("CCCC"));
+        let parts = vec![v, i, tail];
+        let (out, _) = assemble(&parts, &Params::default());
+        assert!(out.iter().any(|a| a.circular), "the circle still forms: {:?}", named(&parts, &out));
+        assert!(
+            out.iter().any(|a| !a.circular && a.parts.iter().any(|s| parts[s.part].name == "t")),
+            "the dead-end part is still offered: {:?}",
+            named(&parts, &out)
+        );
+    }
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::tests::{oh, part};
+    use super::*;
+
+    /// The design in the screenshot: a backbone, two interchangeable CDS parts that
+    /// carry the same two junctions, and a terminator after them. The CDS parts are
+    /// alternatives for one slot, not an ambiguity, and the junctions they share are
+    /// the design's own.
+    #[test]
+    fn alternatives_for_one_slot_share_a_group() {
+        let backbone = Part { seq: vec![b'A'; 500], ..part("v", oh("CCGC"), oh("AACC")) };
+        let cds1 = part("cds1", oh("AACC"), oh("TTGA"));
+        let cds2 = part("cds2", oh("AACC"), oh("TTGA"));
+        let term = part("term", oh("TTGA"), oh("CCGC"));
+        let parts = vec![backbone, cds1, cds2, term];
+        let g = group(&parts).expect("a design with a settled order");
+        assert_eq!(g.backbone, 0);
+        assert_eq!(g.groups[0], Some((1, 1)), "the backbone is group 1");
+        assert_eq!(g.groups[1], Some((2, 2)));
+        assert_eq!(g.groups[2], Some((2, 2)), "both CDS parts fill the same slot");
+        assert_eq!(g.groups[3], Some((3, 3)), "the terminator comes after them");
+        assert_eq!(g.count(), 3);
+        // The shared overhangs are the design's junctions, so they are not ambiguous.
+        for bases in ["AACC", "TTGA", "CCGC"] {
+            assert!(g.is_junction(&oh(bases).unwrap()), "{bases} is a junction");
+        }
+    }
+
+    /// A part that fills the space of two others is reported as spanning both groups.
+    #[test]
+    fn a_part_filling_two_slots_spans_two_groups() {
+        let backbone = Part { seq: vec![b'A'; 500], ..part("v", oh("CCGC"), oh("AACC")) };
+        let cds = part("cds", oh("AACC"), oh("TTGA"));
+        let term = part("term", oh("TTGA"), oh("CCGC"));
+        let both = part("cds-term", oh("AACC"), oh("CCGC"));
+        let parts = vec![backbone, cds, term, both];
+        let g = group(&parts).expect("a design with a settled order");
+        assert_eq!(g.groups[1], Some((2, 2)));
+        assert_eq!(g.groups[2], Some((3, 3)));
+        assert_eq!(g.groups[3], Some((2, 3)), "one part filling both slots");
+        assert_eq!(group_label(g.groups[3].unwrap()), "2–3");
+    }
+
+    /// Two parts that subdivide the same space differently leave no one order to
+    /// report, and a design whose junctions never come back to the backbone has none
+    /// either: both are ambiguous, and the caller still warns.
+    #[test]
+    fn genuinely_ambiguous_designs_have_no_grouping() {
+        let backbone = Part { seq: vec![b'A'; 500], ..part("v", oh("CCGC"), oh("AACC")) };
+        let via_x = vec![
+            backbone.clone(),
+            part("a", oh("AACC"), oh("GGGG")),
+            part("b", oh("GGGG"), oh("CCGC")),
+            // A second route round, subdividing the same space at a different place.
+            part("c", oh("AACC"), oh("TTTT")),
+            part("d", oh("TTTT"), oh("CCGC")),
+        ];
+        assert_eq!(group(&via_x), None, "two subdivisions of the same space");
+
+        let open = vec![backbone, part("a", oh("AACC"), oh("GGGG"))];
+        assert_eq!(group(&open), None, "nothing closes back to the backbone");
     }
 }

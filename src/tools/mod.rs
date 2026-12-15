@@ -1,10 +1,9 @@
 //! Tool views: tabs that are not a single DNA file.
 //!
 //! A cloning reaction takes several sequences and gives several more, so it has no
-//! one document to hang off. A tool therefore opens as its own tab, with its own
-//! pane group, and reaches the rest of the app by queueing new documents
-//! ([`crate::workspace::queue_new_document`]) and by asking for preview panes
-//! ([`ToolEvent::Preview`]).
+//! one document to hang off. A tool therefore opens as its own tab, with its own pane
+//! group, shows what it has made in windows of its own, and reaches the rest of the
+//! app by queueing new documents ([`crate::workspace::queue_new_document`]).
 
 pub mod golden_gate;
 
@@ -12,7 +11,6 @@ use std::sync::Arc;
 
 use gpui::{AnyElement, App, AppContext as _, Entity, IntoElement, SharedString};
 
-use crate::model::Feature;
 use crate::plugins::{self, Plugin};
 
 /// Where a tool comes from.
@@ -101,10 +99,4 @@ pub fn open(id: &str, cx: &mut App) -> Option<ToolPane> {
         "golden-gate" => Some(ToolPane::GoldenGate(cx.new(golden_gate::GoldenGateView::new))),
         _ => None,
     }
-}
-
-/// What a tool asks the pane group around it for.
-pub enum ToolEvent {
-    /// Show this sequence in a preview pane beside the tool.
-    Preview { title: SharedString, seq: Vec<u8>, features: Vec<Feature>, circular: bool },
 }

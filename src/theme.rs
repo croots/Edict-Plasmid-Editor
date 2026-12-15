@@ -88,6 +88,12 @@ pub fn feature(kind: &str) -> Hsla {
     get(|t| t.features[ix])
 }
 
+/// One of the feature fills by number, for telling a list of things apart when they
+/// have no kind of their own — the components of an assembly, say.
+pub fn feature_ix(ix: usize) -> Hsla {
+    get(|t| t.features[ix % t.features.len()])
+}
+
 /// Label color for text drawn on top of `fill`.
 pub fn feature_text(fill: Hsla) -> Hsla {
     get(|t| {
