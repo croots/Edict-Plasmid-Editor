@@ -457,6 +457,20 @@ impl SeqEditor {
         self.select(at, at, false, Some(message.into()), cx);
     }
 
+    /// Make a change for an agent (the MCP server), logged in the history under
+    /// `author` rather than the user alone. The caller checks locks first, and
+    /// selects what changed.
+    pub fn agent_edit<R>(&mut self, author: &str, f: impl FnOnce(&mut Document) -> R) -> R {
+        let out = model::with_author(Some(author), || f(&mut self.doc));
+        if !self.doc.circular {
+            self.wraps = false;
+        }
+        let len = self.doc.len();
+        self.anchor = self.anchor.min(len);
+        self.head = self.head.min(len);
+        out
+    }
+
     /// Make the sequence circular, or linear (the Sequence Info pane).
     pub fn set_circular(&mut self, circular: bool, cx: &mut Context<Self>) {
         if !self.read_only() && !self.locked(self.doc.topology_blocked(circular), cx) {

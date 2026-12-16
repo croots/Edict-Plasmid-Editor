@@ -71,6 +71,8 @@ pub struct BlastView {
     log_seen: usize,
     table_scroll: UniformListScrollHandle,
     align_scroll: ScrollHandle,
+    /// The model that asked for this search through Edict's MCP server, if one did.
+    agent: Option<String>,
     _subs: Vec<Subscription>,
 }
 
@@ -116,8 +118,28 @@ impl BlastView {
             log_seen: 0,
             table_scroll: UniformListScrollHandle::new(),
             align_scroll: ScrollHandle::new(),
+            agent: None,
             _subs: subs,
         }
+    }
+
+    /// A search an agent asked for, with its options filled in.
+    pub fn for_agent(id: TaskId, editor: WeakEntity<SeqEditor>, region: Region, options: Options, who: String, cx: &mut Context<Self>) -> Self {
+        let mut view = BlastView::new(id, editor, region, cx);
+        view.organisms.update(cx, |t, cx| t.set_text(options.organisms.clone(), cx));
+        view.exclude.update(cx, |t, cx| t.set_text(options.exclude_organisms.clone(), cx));
+        view.expect.update(cx, |t, cx| t.set_text(options.expect.clone(), cx));
+        view.title.update(cx, |t, cx| t.set_text(options.title.clone(), cx));
+        view.options = options;
+        view.agent = Some(who);
+        view
+    }
+
+    /// Send the search an agent asked for, without asking.
+    pub fn start_for_agent(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let r = self.start(cx);
+        cx.notify();
+        r
     }
 
     fn manager(&self, cx: &App) -> Entity<tasks::TaskManager> {
@@ -126,28 +148,32 @@ impl BlastView {
 
     /// Send the search, or queue it behind another.
     fn run(&mut self, cx: &mut Context<Self>) {
+        self.error = self.start(cx).err();
+        cx.notify();
+    }
+
+    fn start(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
         let manager = self.manager(cx);
-        if manager.read(cx).task(self.id).map(|t| t.status.clone()) != Some(TaskStatus::Draft) {
-            return;
+        if !matches!(manager.read(cx).task(self.id).map(|t| t.status.clone()), Some(TaskStatus::Draft | TaskStatus::Waiting)) {
+            return Err("The search has already been sent".into());
         }
         let Some(editor) = self.editor.upgrade() else {
-            self.error = Some("The sequence's tab has closed".into());
-            return cx.notify();
+            return Err("The sequence's tab has closed".into());
         };
         if editor.read(cx).doc.version != self.region.version {
-            self.error = Some("The sequence has changed since this dialog opened. Select the region again.".into());
-            return cx.notify();
+            return Err("The sequence has changed since this dialog opened. Select the region again.".into());
         }
         if let Some(p) = self.options.problem() {
-            self.error = Some(p);
-            return cx.notify();
+            return Err(p);
         }
         let Some(email) = settings::shared().email.filter(|e| !e.trim().is_empty()) else {
-            self.error = Some("Add your email address in Settings → Keys first; NCBI asks for one.".into());
-            return cx.notify();
+            return Err("Add your email address in Settings → Keys first; NCBI asks for one.".into());
         };
-        if let Err(e) = settings::update_shared(|s| s.blast = self.options.to_map()) {
-            eprintln!("couldn't save the BLAST options: {e:#}");
+        // An agent's choices aren't remembered as the user's.
+        if self.agent.is_none() {
+            if let Err(e) = settings::update_shared(|s| s.blast = self.options.to_map()) {
+                eprintln!("couldn't save the BLAST options: {e:#}");
+            }
         }
         let mut options = self.options.clone();
         options.title = options.title.trim().to_string();
@@ -161,8 +187,7 @@ impl BlastView {
             m.set_title(id, "BLAST", format!("{} · {shown}", self.options.program.id()), cx);
             m.submit(id, Box::new(runner), Some(span), cx)
         });
-        self.error = r.err().map(|e| format!("{e:#}"));
-        cx.notify();
+        r.map_err(|e| format!("{e:#}"))
     }
 
     fn results(&self, cx: &App) -> Option<Arc<BlastResults>> {
@@ -641,10 +666,10 @@ impl Render for BlastView {
                 .when(!primary, |d| d.border_color(theme::border()).hover(|s| s.bg(theme::hover())))
                 .child(text)
         };
-        let background = || {
-            button("background", "Background".into(), false)
-                .on_click(|_, _, cx| tasks::manager(cx).update(cx, |m, cx| m.background(cx)))
+        let background_as = |text: &str| {
+            button("background", text.into(), false).on_click(|_, _, cx| tasks::manager(cx).update(cx, |m, cx| m.background(cx)))
         };
+        let background = || background_as("Background");
         let dismiss = |text: &str| {
             button("dismiss", text.into(), false).on_click(move |_, _, cx| tasks::manager(cx).update(cx, |m, cx| m.dismiss(id, cx)))
         };
@@ -652,17 +677,21 @@ impl Render for BlastView {
         let res = self.results(cx);
         let mut footer = div().flex().flex_row().items_center().gap_2();
         let body: AnyElement = match &status {
-            TaskStatus::Draft => {
+            TaskStatus::Draft | TaskStatus::Waiting => {
                 let email_missing = settings::shared().email.is_none_or(|e| e.trim().is_empty());
+                let asked = status == TaskStatus::Waiting;
+                footer = footer.child(div().flex_1().text_xs().text_color(theme::muted_text()).child(if ahead > 0 {
+                    format!("{ahead} NCBI search{} ahead; this one will wait its turn.", if ahead == 1 { "" } else { "es" })
+                } else {
+                    "NCBI runs one search at a time from here.".to_string()
+                }));
+                // An agent's request: Decline answers it; Later leaves it waiting in the list.
+                footer = if asked {
+                    footer.child(dismiss("Decline")).child(background_as("Later"))
+                } else {
+                    footer.child(button("cancel", "Cancel".into(), false).on_click(|_, _, cx| tasks::manager(cx).update(cx, |m, cx| m.background(cx))))
+                };
                 footer = footer
-                    .child(div().flex_1().text_xs().text_color(theme::muted_text()).child(if ahead > 0 {
-                        format!("{ahead} NCBI search{} ahead; this one will wait its turn.", if ahead == 1 { "" } else { "es" })
-                    } else {
-                        "NCBI runs one search at a time from here.".to_string()
-                    }))
-                    .child(button("cancel", "Cancel".into(), false).on_click(|_, _, cx| {
-                        tasks::manager(cx).update(cx, |m, cx| m.background(cx))
-                    }))
                     .child(
                         button("run", if ahead > 0 { "Queue".into() } else { "Run BLAST".into() }, true)
                             .on_click(cx.listener(|this, _, _, cx| this.run(cx))),
@@ -681,6 +710,12 @@ impl Render for BlastView {
                                 .text_xs()
                                 .child("NCBI asks for a contact email with each search. Add yours in Settings → Keys."),
                         )
+                    })
+                    .when_some(self.agent.clone().filter(|_| asked), |d, who| {
+                        d.child(div().text_sm().child(format!(
+                            "{who} wants to search NCBI with {}. Nothing is sent until you run it; the results then go back to {who}.",
+                            self.region.describe()
+                        )))
                     })
                     .child(self.form(cx))
                     .into_any_element()

@@ -25,7 +25,6 @@ use crate::sequence_info::SequenceInfoView;
 use crate::sequencing::SequencingView;
 use crate::map::{DnaMap, MapMode};
 use crate::structure_view::StructureView;
-use crate::terminal::TerminalView;
 use crate::theme;
 use crate::tools::ToolPane;
 
@@ -84,7 +83,6 @@ enum PaneView {
     Sequence,
     Map(Entity<DnaMap>),
     Structure(Entity<StructureView>),
-    Terminal(Entity<TerminalView>),
     Info(Entity<SequenceInfoView>),
     Restriction(Entity<RestrictionView>),
     Primers(Entity<PrimerView>),
@@ -106,6 +104,15 @@ enum Node {
 }
 
 impl Node {
+    /// The terminal a tool tab is for, if it is one.
+    fn terminal(&self) -> Option<Entity<crate::terminal::TerminalView>> {
+        match self {
+            Node::Leaf { view: PaneView::Tool(ToolPane::Terminal(t)), .. } => Some(t.clone()),
+            Node::Leaf { .. } => None,
+            Node::Split { a, b, .. } => a.terminal().or_else(|| b.terminal()),
+        }
+    }
+
     fn contains_leaf(&self, leaf: usize) -> bool {
         match self {
             Node::Leaf { id, .. } => *id == leaf,
@@ -229,8 +236,6 @@ enum NewPane {
     Map,
     /// A 3D structure pane, showing this structure if given.
     Structure(Option<String>),
-    /// A shell in the document's folder.
-    Terminal,
     /// Topology, the lock and the edit log.
     Info,
     /// Restriction enzymes: cut sites and digests.
@@ -279,8 +284,18 @@ impl PaneGroup {
 
     /// A tool tab's panes: the tool where the editor would be. A tool shows what it
     /// makes in its own windows, so it asks the pane group for nothing.
-    pub fn for_tool(tool: ToolPane, _cx: &mut Context<Self>) -> Self {
-        Self::with(None, PaneView::Tool(tool), Vec::new())
+    pub fn for_tool(tool: ToolPane, cx: &mut Context<Self>) -> Self {
+        let mut subscriptions = Vec::new();
+        if let ToolPane::Terminal(term) = &tool {
+            // Title changes from the shell show in the pane header.
+            subscriptions.push(cx.observe(term, |_, _, cx| cx.notify()));
+        }
+        Self::with(None, PaneView::Tool(tool), subscriptions)
+    }
+
+    /// The terminal this tab is for, if it is a terminal's tab.
+    pub fn terminal(&self) -> Option<Entity<crate::terminal::TerminalView>> {
+        self.root.terminal()
     }
 
     fn with(editor: Option<Entity<SeqEditor>>, root: PaneView, subscriptions: Vec<Subscription>) -> Self {
@@ -319,14 +334,6 @@ impl PaneGroup {
                 }
                 v
             })),
-            NewPane::Terminal => {
-                let doc_dir = editor.read(cx).doc.path.parent().map(|p| p.to_path_buf());
-                let cwd = doc_dir.filter(|p| p.is_dir()).or_else(|| std::env::current_dir().ok()).unwrap_or_default();
-                let term = cx.new(|cx| TerminalView::new(cwd, cx));
-                // Title changes from the shell show in the pane header.
-                cx.observe(&term, |_, _, cx| cx.notify()).detach();
-                PaneView::Terminal(term)
-            }
             NewPane::Info => PaneView::Info(cx.new(|cx| SequenceInfoView::new(editor, cx))),
             NewPane::Restriction => PaneView::Restriction(cx.new(|cx| RestrictionView::new(editor, cx))),
             NewPane::Primers => PaneView::Primers(cx.new(|cx| PrimerView::new(editor, cx))),
@@ -442,7 +449,6 @@ impl PaneGroup {
             .child(item(("split-restriction", 0), "Restriction Enzymes".into(), NewPane::Restriction))
             .child(item(("split-primers", 0), "Primers".into(), NewPane::Primers))
             .child(item(("split-sequencing", 0), "Sequencing".into(), NewPane::Sequencing))
-            .child(item(("split-terminal", 0), "Terminal".into(), NewPane::Terminal))
             .child(item(("split-info", 0), "Sequence Info".into(), NewPane::Info))
             .child(div().h(px(1.0)).my_1().bg(theme::border()));
         if structures.is_empty() {
@@ -672,15 +678,11 @@ impl PaneGroup {
             PaneView::Sequence => "SEQUENCE".into(),
             PaneView::Map(_) => "MAP".into(),
             PaneView::Structure(_) => "STRUCTURE".into(),
-            PaneView::Terminal(t) => match t.read(cx).title() {
-                "" => "TERMINAL".into(),
-                title => format!("TERMINAL · {title}").into(),
-            },
             PaneView::Info(_) => "SEQUENCE INFO".into(),
             PaneView::Restriction(_) => "RESTRICTION".into(),
             PaneView::Primers(_) => "PRIMERS".into(),
             PaneView::Sequencing(_) => "SEQUENCING".into(),
-            PaneView::Tool(t) => t.title(),
+            PaneView::Tool(t) => t.title(cx),
         };
         let mut header = div()
             .id(("pane-header", id))
@@ -774,7 +776,6 @@ impl PaneGroup {
             },
             PaneView::Map(map) => map.clone().into_any_element(),
             PaneView::Structure(s) => s.clone().into_any_element(),
-            PaneView::Terminal(t) => t.clone().into_any_element(),
             PaneView::Info(i) => i.clone().into_any_element(),
             PaneView::Restriction(r) => r.clone().into_any_element(),
             PaneView::Primers(p) => p.clone().into_any_element(),
@@ -843,7 +844,6 @@ impl Render for PaneGroup {
             let title = match self.root.view(d.leaf) {
                 Some(PaneView::Sequence) => "SEQUENCE",
                 Some(PaneView::Structure(_)) => "STRUCTURE",
-                Some(PaneView::Terminal(_)) => "TERMINAL",
                 Some(PaneView::Info(_)) => "SEQUENCE INFO",
                 Some(PaneView::Restriction(_)) => "RESTRICTION",
                 Some(PaneView::Primers(_)) => "PRIMERS",

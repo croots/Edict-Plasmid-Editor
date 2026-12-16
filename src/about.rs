@@ -24,7 +24,7 @@ const CRATES: &str = include_str!("../licenses/rust-crates.tsv");
 const NOTICES: &[Notice] = &[
     Notice {
         name: "libghostty-vt 1.0.1",
-        what: "Terminal emulation in the terminal pane, from the Ghostty terminal.",
+        what: "Terminal emulation in the Terminal tool, from the Ghostty terminal.",
         license: "MIT",
         url: "https://ghostty.org",
         text: include_str!("../licenses/ghostty.txt"),
@@ -73,7 +73,7 @@ const NOTICES: &[Notice] = &[
     },
     Notice {
         name: "portable-pty",
-        what: "Starts the shell of the terminal pane, from WezTerm.",
+        what: "Starts the shell of the Terminal tool, from WezTerm.",
         license: "MIT",
         url: "https://github.com/wezterm/wezterm",
         text: include_str!("../licenses/portable-pty.txt"),

@@ -44,6 +44,8 @@ fn limit(service: &str) -> usize {
 pub enum TaskStatus {
     /// Its dialog is open but it hasn't been started.
     Draft,
+    /// Waiting on the user: an agent's change to approve. Nothing runs.
+    Waiting,
     Queued,
     Running,
     /// Cancel was pressed; the worker hasn't stopped yet.
@@ -65,6 +67,7 @@ impl TaskStatus {
     pub fn label(&self) -> &'static str {
         match self {
             TaskStatus::Draft => "Not started",
+            TaskStatus::Waiting => "Waiting for you",
             TaskStatus::Queued => "Queued",
             TaskStatus::Running => "Running",
             TaskStatus::Cancelling => "Cancelling",
@@ -274,6 +277,27 @@ impl TaskManager {
         id
     }
 
+    /// Add a task that waits on the user (an agent's change to approve) with `view`
+    /// as its dialog. It shows in the sidebar; `forward` also puts it in front.
+    pub fn waiting(
+        &mut self,
+        kind: impl Into<String>,
+        title: impl Into<String>,
+        editor: WeakEntity<SeqEditor>,
+        view: impl FnOnce(TaskId, &mut Context<Self>) -> AnyView,
+        forward: bool,
+        cx: &mut Context<Self>,
+    ) -> TaskId {
+        let front = self.foreground;
+        let id = self.create(kind, title, editor, view, cx);
+        let t = self.task_mut(id).unwrap();
+        t.status = TaskStatus::Waiting;
+        t.unseen = !forward;
+        self.foreground = if forward { Some(id) } else { front };
+        cx.notify();
+        id
+    }
+
     pub fn set_title(&mut self, id: TaskId, kind: impl Into<String>, title: impl Into<String>, cx: &mut Context<Self>) {
         if let Some(t) = self.task_mut(id) {
             t.kind = kind.into();
@@ -293,7 +317,7 @@ impl TaskManager {
     /// locked.
     pub fn submit(&mut self, id: TaskId, runner: Box<dyn TaskRunner>, lock: Option<(usize, usize)>, cx: &mut Context<Self>) -> Result<()> {
         let Some(t) = self.task_mut(id) else { bail!("no such task") };
-        if t.status != TaskStatus::Draft {
+        if !matches!(t.status, TaskStatus::Draft | TaskStatus::Waiting) {
             bail!("already started");
         }
         if let Some((s, e)) = lock {
