@@ -111,6 +111,19 @@ impl Feature {
     }
 }
 
+/// The fewest bases of a feature a cut or a primer may leave and still carry it over.
+/// Below this it is a stub — a neighbouring gene's lone stop codon caught at the edge
+/// of an amplicon, say — rather than the feature itself.
+pub const MIN_PARTIAL_BASES: usize = 4;
+
+/// Whether a feature that a cut or primer left only `retained` bases of (out of `full`)
+/// is worth carrying over, rather than being a stub to drop: it has to keep at least
+/// [`MIN_PARTIAL_BASES`] and at least a tenth of itself. Only a feature actually clipped
+/// at an end is judged this way; one that falls wholly inside is always kept.
+pub fn keep_partial(retained: usize, full: usize) -> bool {
+    retained >= MIN_PARTIAL_BASES && retained * 10 >= full
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
     /// Our zip container (`.edna`), the only format that keeps edit history.

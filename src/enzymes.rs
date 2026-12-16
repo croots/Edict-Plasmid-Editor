@@ -397,26 +397,34 @@ pub fn fragment_features(features: &[Feature], n: usize, f: &Fragment) -> Vec<Fe
         .filter_map(|feat| {
             let mut segs: Vec<(usize, usize)> = Vec::with_capacity(feat.segments.len());
             // Whether the cut took bases off the front or the back of the feature, so
-            // the fragment can say that it holds only part of it.
+            // the fragment can say that it holds only part of it, and how much of it
+            // the fragment holds against its whole length.
             let (mut cut_front, mut cut_back) = (false, false);
+            let (mut retained, mut full) = (0usize, 0usize);
             for &(s, e) in &feat.segments {
                 if e <= s {
                     continue;
                 }
+                full += e - s;
                 // The fragment may run through the origin, so each segment is tried
                 // where it lies and one turn further on; whatever falls inside the
-                // fragment is kept, cut off at the ends the enzyme made. A feature
-                // the cut runs through is still worth having — a CDS whose stop codon
-                // was changed is the same CDS — so only one that misses the fragment
-                // altogether is dropped.
+                // fragment is kept, cut off at the ends the enzyme made.
                 for k in [0, n] {
                     let (lo, hi) = ((s + k).max(from), (e + k).min(to));
                     if hi > lo {
                         cut_front |= s + k < from;
                         cut_back |= e + k > to;
+                        retained += hi - lo;
                         segs.push((lo - from, hi - from));
                     }
                 }
+            }
+            // A feature the cut runs through is still worth having — a CDS whose stop
+            // codon was changed is the same CDS — but a stub the cut only clipped the
+            // edge of (a neighbouring gene's lone stop codon, say) is dropped rather
+            // than carried over as its own feature.
+            if (cut_front || cut_back) && !crate::model::keep_partial(retained, full) {
+                return None;
             }
             segs.sort_unstable();
             segs.dedup();
@@ -597,6 +605,22 @@ mod tests {
         // A feature the cut leaves alone is not marked.
         let whole = Fragment { start: 0, len: 30, left: None, right: None, circular: false };
         assert_eq!(fragment_features(&features, 30, &whole)[0].cuts(), (false, false));
+    }
+
+    /// A feature a cut clips down to a stub — a neighbouring gene's lone stop codon,
+    /// say — is dropped rather than carried onto the fragment as a tiny feature, while
+    /// the feature the fragment mostly holds stays.
+    #[test]
+    fn a_feature_clipped_to_a_stub_is_dropped() {
+        let f = |segs: Vec<(usize, usize)>| Feature { kind: "CDS".into(), label: "x".into(), segments: segs, strand: 1, source: None };
+        // A neighbour 20 bases long with only its last 2 inside the fragment, and a
+        // gene 30 long that the fragment holds all but 3 bases of.
+        let features = vec![f(vec![(0, 20)]), f(vec![(22, 52)])];
+        let frag = Fragment { start: 18, len: 31, left: None, right: None, circular: false };
+        let out = fragment_features(&features, 100, &frag);
+        assert_eq!(out.len(), 1, "the stub is dropped, the gene kept: {out:?}");
+        assert_eq!(out[0].segments, vec![(4, 31)]);
+        assert_eq!(out[0].cuts(), (false, true));
     }
 
     #[test]

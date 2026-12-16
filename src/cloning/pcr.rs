@@ -77,13 +77,18 @@ pub fn product_span(n: usize, circular: bool, f: &Binding, f_len: usize, r: &Bin
 
 /// The product one pair of binding sites gives, or `None` when the pair gives nothing
 /// or the product would be longer than [`MAX_PRODUCT`].
-pub fn product(seq: &[u8], circular: bool, features: &[Feature], fwd: &Primer, rev: &Primer, f: &Binding, r: &Binding) -> Option<Amplicon> {
+/// `skip` names template features (indices into `features`) to leave out of the
+/// product: the `primer_bind` features of the two primers being used, which the product
+/// re-adds full length, tail and all, so carrying the template's own would annotate each
+/// used primer twice.
+#[allow(clippy::too_many_arguments)]
+pub fn product(seq: &[u8], circular: bool, features: &[Feature], skip: &[usize], fwd: &Primer, rev: &Primer, f: &Binding, r: &Binding) -> Option<Amplicon> {
     let (fl, rl) = (fwd.binding.len(), rev.binding.len());
     let span = product_span(seq.len(), circular, f, fl, r, rl)?;
     if span > MAX_PRODUCT {
         return None;
     }
-    Some(assemble_product(seq, circular, features, fwd, rev, f, r, f.start, span))
+    Some(assemble_product(seq, circular, features, skip, fwd, rev, f, r, f.start, span))
 }
 
 /// One product the primers already attached to a template could give.
@@ -145,7 +150,10 @@ pub fn pairs(seq: &[u8], circular: bool, attached: &[primers::Attached]) -> Vec<
 pub fn amplify_pair(seq: &[u8], circular: bool, features: &[Feature], attached: &[primers::Attached], pair: &Pair) -> Option<Amplicon> {
     let (f, r) = (attached.get(pair.fwd)?, attached.get(pair.rev)?);
     let n = seq.len();
-    product(seq, circular, features, &primer_of(f), &primer_of(r), &binding_of(f, n), &binding_of(r, n))
+    // The product re-adds these two primers over their whole oligos, so the template's
+    // own `primer_bind` features for them are left out rather than doubled up.
+    let skip = [f.feature, r.feature];
+    product(seq, circular, features, &skip, &primer_of(f), &primer_of(r), &binding_of(f, n), &binding_of(r, n))
 }
 
 /// The binding footprint of an attached primer, as a [`Binding`] of the stored primer's
@@ -186,6 +194,7 @@ fn assemble_product(
     seq: &[u8],
     circular: bool,
     features: &[Feature],
+    skip: &[usize],
     fwd: &Primer,
     rev: &Primer,
     f: &Binding,
@@ -211,31 +220,41 @@ fn assemble_product(
     let offset = tail_f.len();
     let mut out_features: Vec<Feature> = features
         .iter()
-        .filter_map(|feat| {
+        .enumerate()
+        .filter(|(i, _)| !skip.contains(i))
+        .filter_map(|(_, feat)| {
             let mut segments: Vec<(usize, usize)> = Vec::with_capacity(feat.segments.len());
             // Whether the primers left some of the feature behind at either end, so
-            // the product can say that it holds only part of it.
+            // the product can say that it holds only part of it, and how much of it
+            // the product holds against its whole length.
             let (mut cut_front, mut cut_back) = (false, false);
+            let (mut retained, mut full) = (0usize, 0usize);
             for &(s, e) in &feat.segments {
                 if e <= s {
                     continue;
                 }
+                full += e - s;
                 // The product may run through the origin, so each segment is tried
                 // where it lies and one turn further on; whatever the primers copied
-                // is kept, cut off where they stop. A feature the product only holds
-                // part of is still worth having — a CDS whose stop codon the reverse
-                // primer replaced is the same CDS — so only one that falls outside
-                // the product altogether is dropped.
+                // is kept, cut off where they stop.
                 for k in [0, n] {
                     let (lo, hi) = ((s + k).max(start), (e + k).min(start + span));
                     if hi > lo {
                         cut_front |= s + k < start;
                         cut_back |= e + k > start + span;
+                        retained += hi - lo;
                         segments.push((lo - start + offset, hi - start + offset));
                     }
                 }
             }
             if segments.is_empty() {
+                return None;
+            }
+            // A feature the product only holds part of is still worth having — a CDS
+            // whose stop codon the reverse primer replaced is the same CDS — but a
+            // stub the primers only clipped the edge of (a neighbouring gene's lone
+            // stop codon, say) is dropped rather than carried over as its own feature.
+            if (cut_front || cut_back) && !model::keep_partial(retained, full) {
                 return None;
             }
             segments.sort_unstable();
@@ -307,7 +326,7 @@ mod tests {
         let mut out: Vec<Amplicon> = Vec::new();
         for f in forward.iter().filter(|b| b.forward) {
             for r in reverse.iter().filter(|b| !b.forward) {
-                if let Some(a) = product(seq, circular, features, fwd, rev, f, r) {
+                if let Some(a) = product(seq, circular, features, &[], fwd, rev, f, r) {
                     out.push(a);
                 }
             }
@@ -478,6 +497,62 @@ mod tests {
         assert!(!found[0].through_origin && !found[0].too_long);
         let p = amplify_pair(&seq, false, &features, &attached, &found[0]).expect("product");
         assert_eq!(p.seq, seq);
+        // Each used primer is annotated once, not twice: the template already carries a
+        // `primer_bind` for it, and the product adds its own, so the template's is left
+        // out rather than doubling up.
+        for name in ["f", "r"] {
+            let n = p.features.iter().filter(|x| x.kind == primers::KIND && x.label == name).count();
+            assert_eq!(n, 1, "{name} should be attached once, not {n} times: {:?}", p.features);
+        }
+    }
+
+    /// The bug this guards: a primer attached to a template carries its own
+    /// `primer_bind`, and the product carries the primer again over its whole oligo —
+    /// tail and all. Carrying both annotated each used primer twice, once short and
+    /// once full length; now only the product's full-length one survives.
+    #[test]
+    fn a_used_primer_is_not_annotated_twice() {
+        let seq = template();
+        // Tails that carry the primer past the template, so the two annotations differ
+        // in length and the duplicate would be plain to see.
+        let f = primer("f", "GGGGG", "ATGGCGAATTCG");
+        let rev_site = &seq[seq.len() - 12..];
+        let r = primer("r", "CCCCC", &String::from_utf8(model::reverse_complement(rev_site)).unwrap());
+        let mut features = attach(&seq, false, &f);
+        features.extend(attach(&seq, false, &r));
+        let attached = primers::attached(&seq, false, &features);
+        let found = pairs(&seq, false, &attached);
+        let p = amplify_pair(&seq, false, &features, &attached, &found[0]).expect("product");
+        let fwd: Vec<&Feature> = p.features.iter().filter(|x| x.kind == primers::KIND && x.label == "f").collect();
+        assert_eq!(fwd.len(), 1, "{fwd:?}");
+        // And the one that survives is the full-length one, reaching into the tail.
+        assert_eq!(fwd[0].segments, vec![(0, 5 + 12)]);
+    }
+
+    /// A template feature the primers clip down to a stub — a neighbouring gene whose
+    /// stop codon the amplicon just catches, say — is dropped rather than carried over
+    /// as a tiny feature of its own, while a feature the product mostly holds stays.
+    #[test]
+    fn a_feature_clipped_to_a_stub_is_dropped() {
+        let seq = template();
+        let n = seq.len();
+        let f = primer("f", "", "ATGGCGAATTCG");
+        // The reverse primer lands inside the template, so the product is a sub-span
+        // and features reaching past its 3' end are clipped there.
+        let r = primer("r", "", &String::from_utf8(model::reverse_complement(&seq[n - 30..n - 18])).unwrap());
+        let features = vec![
+            // A neighbour reaching only 2 bases into the product's 3' end: a stub.
+            Feature::with_qualifiers("CDS", "neighbour", vec![(n - 20, n - 14)], 1, vec![]),
+            // The target, whose last few bases the primer clips: most of it is kept.
+            Feature::with_qualifiers("CDS", "target", vec![(20, n - 10)], 1, vec![]),
+        ];
+        // The fixture's filler repeats, so a mismatching primer finds shorter, spurious
+        // sites too; the clean product is the longest and comes last.
+        let out = amplify(&seq, false, &features, &f, &r);
+        let p = out.last().expect("product");
+        assert!(p.features.iter().all(|x| x.label != "neighbour"), "the stub is dropped: {:?}", p.features);
+        let target = p.features.iter().find(|x| x.label == "target").expect("the target survives");
+        assert_eq!(target.cuts(), (false, true));
     }
 
     /// The bug this guards: on a circular template, primers that point away from each
