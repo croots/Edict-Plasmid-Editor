@@ -228,6 +228,8 @@ impl TerminalView {
             cmd.cwd(&self.cwd);
         }
         Self::terminal_env(&mut cmd);
+        // Agents run in this shell can reach Edict's MCP server (not a plugin's, though).
+        crate::mcp::terminal_env(&mut cmd);
         let child = pair.slave.spawn_command(cmd)?;
         drop(pair.slave);
         let killer = child.clone_killer();

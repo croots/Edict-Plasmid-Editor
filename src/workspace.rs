@@ -271,6 +271,19 @@ impl Workspace {
             shown_task: None,
             _tasks,
         };
+        // Agents in the Terminal tool reach the open documents through the MCP server.
+        if let Some(calls) = crate::mcp::start() {
+            cx.spawn_in(window, async move |this, cx| {
+                while let Ok(call) = calls.recv().await {
+                    let result = this
+                        .update_in(cx, |ws, window, cx| crate::mcp::tools::call(ws, &call, window, cx))
+                        .unwrap_or_else(|_| Err("Edict is closing".into()));
+                    call.reply.send(result).ok();
+                }
+            })
+            .detach();
+            cx.on_app_quit(|_, _| async { crate::mcp::stop() }).detach();
+        }
         crate::model::set_author(ws.settings.effective_author());
         settings::set_shared(ws.settings.clone());
         ws.remember_folder(cx);
@@ -481,6 +494,45 @@ impl Workspace {
     fn update_title(&self, window: &mut Window) {
         let name = self.root.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| self.root.display().to_string());
         window.set_window_title(&format!("{name} — Edict"));
+    }
+
+    // ----- for the MCP server ------------------------------------------------------
+
+    pub(crate) fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// The open sequence files, each with whether its tab is the front one.
+    pub(crate) fn agent_documents(&self) -> Vec<(Entity<SeqEditor>, bool)> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(ix, t)| match &t.content {
+                TabContent::Editor(ed, _) => Some((ed.clone(), self.active == Some(ix))),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Open a file for an agent, leaving the front tab and the focus where they were:
+    /// the agent is likely in a terminal tab the user is typing into.
+    pub(crate) fn open_for_agent(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) -> Result<Entity<SeqEditor>, String> {
+        if !path.is_file() {
+            return Err(format!("No file at {}", path.display()));
+        }
+        let (front, focus) = (self.active, window.focused(cx));
+        self.open(path, window, cx);
+        let opened = self.active;
+        self.active = front.or(opened);
+        if let Some(f) = focus {
+            window.focus(&f);
+        }
+        cx.notify();
+        match opened.map(|ix| &self.tabs[ix].content) {
+            Some(TabContent::Editor(ed, _)) => Ok(ed.clone()),
+            Some(TabContent::Failed(e)) => Err(e.to_string()),
+            _ => Err(format!("Could not open {}", path.display())),
+        }
     }
 
     fn active_editor(&self) -> Option<Entity<SeqEditor>> {

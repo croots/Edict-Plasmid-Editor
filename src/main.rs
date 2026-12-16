@@ -17,6 +17,7 @@ mod layout;
 mod locks;
 mod map;
 mod map_layout;
+mod mcp;
 mod model;
 mod notify;
 mod panes;
@@ -52,6 +53,10 @@ use gpui::{px, size, App, AppContext, Application, Bounds, TitlebarOptions, Wind
 use workspace::Workspace;
 
 fn main() {
+    // `edict mcp`: the MCP server's stdio end, for agents in Edict's terminal.
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        std::process::exit(mcp::bridge());
+    }
     // Usage: edict [folder] [file-to-open]. Without a folder, reopen the last one.
     let mut args = std::env::args().skip(1);
     let root = args
