@@ -204,6 +204,24 @@ pub fn list() -> Value {
             }, "required": ["plugin", "model"] },
             "annotations": write,
         },
+        {
+            "name": "blast",
+            "description": "Search NCBI BLAST with a document's bases, all of them or a range, as a task in Edict's queue, and wait for the results. The file is not changed. The user may have to approve the search before it is sent, and NCBI searches take from under a minute to many minutes. Returns the hits, best first, with where each matches in the document.",
+            "inputSchema": { "type": "object", "properties": {
+                "document": document,
+                "start": { "type": "integer", "description": "First base, 1-based. Leave out start and end for the whole sequence." },
+                "end": { "type": "integer", "description": "Last base, inclusive. Before start on a circular sequence, the range runs through the origin." },
+                "program": { "type": "string", "enum": ["megablast", "dc-megablast", "blastn", "blastx", "tblastx"], "description": "Defaults to the user's last choice, else megablast. blastx searches proteins with the translated bases." },
+                "database": { "type": "string", "description": "Nucleotide: core_nt, nt, refseq_select_rna, refseq_rna, pdbnt. Protein (blastx): clustered_nr, nr, refseq_select, refseq_protein, swissprot, pdb. Defaults to the user's last choice for the program." },
+                "organisms": { "type": "string", "description": "Only these organisms: names or taxids, comma-separated." },
+                "exclude_organisms": { "type": "string", "description": "Leave out these organisms: names or taxids, comma-separated." },
+                "expect": { "type": "number", "description": "E-value threshold. Defaults to the user's, else 0.05." },
+                "max_targets": { "type": "integer", "enum": [10, 50, 100, 250, 500, 1000, 5000], "description": "How many hits NCBI returns at most." },
+                "max_hits": { "type": "integer", "description": "How many hits to report here. Default 25; the rest stay in Edict's results." },
+                "model": model
+            }, "required": ["model"] },
+            "annotations": { "readOnlyHint": true, "openWorldHint": true },
+        },
     ])
 }
 
@@ -226,6 +244,7 @@ pub fn call(ws: &mut Workspace, call: Call, window: &mut Window, cx: &mut Contex
             None => Err(format!("No tool called {t}")),
             Some(kind) => match permissions::get(&shared, t, kind) {
                 Permission::Deny => refused(&describe_tool(t)),
+                level if kind == Kind::Search => return blast(ws, &a, level, reply, cx),
                 _ if kind == Kind::Read => read(ws, t, &a, window, cx),
                 level => return edit(ws, t, &a, level, reply, cx),
             },
@@ -310,7 +329,7 @@ fn edit(ws: &mut Workspace, tool: &str, a: &Args, level: Permission, reply: supe
             let forward = ws.terminal_in_front(cx);
             approval::ask(approval::Request { editor: ed.downgrade(), author, tool: tool.to_string(), doc_name, what, change, reply }, forward, cx);
         }
-        Permission::Deny => unreachable!(),
+        Permission::Deny | Permission::AskRun => unreachable!("an edit is never Deny or Ask run here"),
     }
 }
 
@@ -608,7 +627,7 @@ fn list_plugins(cx: &App) -> String {
                 "allowed": match level {
                     Permission::Deny => "no: the user denies agents this plugin",
                     Permission::ReadOnly => "run only: its results come back but are not added to the file",
-                    Permission::Ask => "run, and the user decides whether to add the results",
+                    Permission::Ask | Permission::AskRun => "run, and the user decides whether to add the results",
                     Permission::Write => "run and add the results",
                 },
                 "can_run": p.resolve_env().is_ok(),
@@ -788,11 +807,198 @@ fn poll(ws: &mut Workspace, w: &mut Watch, cx: &mut Context<Workspace>) -> Optio
                     }
                     None
                 }
-                Permission::Deny => Some(Err("Denied".into())),
+                Permission::Deny | Permission::AskRun => Some(Err("Denied".into())),
             }
         }
         Some(_) => None,
     }
+}
+
+// ----- BLAST -------------------------------------------------------------------------
+
+/// Search NCBI for an agent: sent straight away when allowed, else once the user
+/// presses Run in the search's dialog. The reply comes when the results are in.
+fn blast(ws: &mut Workspace, a: &Args, level: Permission, reply: super::Reply, cx: &mut Context<Workspace>) {
+    match start_blast(ws, a, level, cx) {
+        Err(e) => drop(reply.send(Err(e))),
+        Ok(mut watch) => {
+            cx.spawn(async move |_, cx| loop {
+                cx.background_executor().timer(Duration::from_millis(500)).await;
+                match cx.update(|cx| poll_blast(&mut watch, cx)) {
+                    Ok(None) => continue,
+                    Ok(Some(answer)) => break drop(reply.send(answer)),
+                    Err(_) => break drop(reply.send(Err("Edict is closing".into()))),
+                }
+            })
+            .detach();
+        }
+    }
+}
+
+struct BlastWatch {
+    id: TaskId,
+    /// Where the searched bases start in the document (0-based), and its length.
+    start: usize,
+    len: usize,
+    max_hits: usize,
+    sent: bool,
+}
+
+fn start_blast(ws: &mut Workspace, a: &Args, level: Permission, cx: &mut Context<Workspace>) -> Result<BlastWatch, String> {
+    use crate::blast::{dialog::BlastView, Options, Program, MAX_TARGETS};
+    let model = a.str("model")?.map(str::trim).filter(|m| !m.is_empty()).ok_or("model is required: the name of the model asking")?.to_string();
+    if settings::shared().email.is_none_or(|e| e.trim().is_empty()) {
+        return Err("NCBI asks for a contact email with each search, and the user hasn't given one. They can add it in Edict's Settings → Keys.".into());
+    }
+    let ed = document(ws, a, cx)?;
+    let region = {
+        let doc = &ed.read(cx).doc;
+        let len = doc.len();
+        if len == 0 {
+            return Err("The sequence is empty".into());
+        }
+        let (start, end) = match (a.int("start")?, a.int("end")?) {
+            (None, None) => (0, len),
+            (Some(s), Some(e)) => check_range(s, e, len, doc.circular)?,
+            _ => return Err("Give both start and end, or neither for the whole sequence".into()),
+        };
+        crate::blast::dialog::Region { start, end, bases: Selection { start, end }.bases(&doc.seq), doc_name: doc.name.clone(), version: doc.version }
+    };
+
+    let mut options = Options::from_map(&settings::shared().blast);
+    options.title.clear();
+    if let Some(p) = a.str("program")? {
+        options.set_program(Program::from_id(p).ok_or_else(|| format!("No BLAST program {p}: use megablast, dc-megablast, blastn, blastx or tblastx"))?);
+    }
+    if let Some(db) = a.str("database")? {
+        let known = options.program.databases();
+        if !known.iter().any(|(id, _)| *id == db) {
+            let ids: Vec<&str> = known.iter().map(|(id, _)| *id).collect();
+            return Err(format!("{} searches these databases: {}", options.program.id(), ids.join(", ")));
+        }
+        options.database = db.to_string();
+    }
+    if let Some(o) = a.str("organisms")? {
+        options.organisms = o.to_string();
+    }
+    if let Some(o) = a.str("exclude_organisms")? {
+        options.exclude_organisms = o.to_string();
+    }
+    match a.0.get("expect") {
+        None | Some(Value::Null) => {}
+        Some(Value::Number(n)) => options.expect = n.to_string(),
+        Some(Value::String(s)) => options.expect = s.clone(),
+        Some(_) => return Err("expect must be a number".into()),
+    }
+    if let Some(n) = a.int("max_targets")? {
+        let n = u32::try_from(n).ok().filter(|n| MAX_TARGETS.contains(n)).ok_or("max_targets must be 10, 50, 100, 250, 500, 1000 or 5000")?;
+        options.max_targets = n;
+    }
+    if let Some(p) = options.problem() {
+        return Err(p);
+    }
+    let max_hits = a.int("max_hits")?.unwrap_or(25).max(1);
+
+    let (start, len) = (region.start, ed.read(cx).doc.len());
+    let who = model.clone();
+    let title = format!("{model} wants to BLAST {}", region.describe());
+    let editor = ed.downgrade();
+    let manager = tasks::manager(cx);
+    let mut made: Option<Entity<BlastView>> = None;
+    let make = |id, cx: &mut Context<tasks::TaskManager>| {
+        let view = cx.new(|cx| BlastView::for_agent(id, editor.clone(), region, options, who, cx));
+        made = Some(view.clone());
+        view.into()
+    };
+    let id = if level == Permission::AskRun {
+        // The user decides: up front if they're at the terminal, else in the task list.
+        let forward = ws.terminal_in_front(cx);
+        manager.update(cx, |m, cx| m.waiting("BLAST", title, ed.downgrade(), make, forward, cx))
+    } else {
+        let id = manager.update(cx, |m, cx| {
+            let front = m.foreground;
+            let id = m.create("BLAST", title, ed.downgrade(), make, cx);
+            m.foreground = front;
+            id
+        });
+        let view = made.expect("the view was made");
+        if let Err(e) = view.update(cx, |v, cx| v.start_for_agent(cx)) {
+            manager.update(cx, |m, cx| m.dismiss(id, cx));
+            return Err(e);
+        }
+        id
+    };
+    Ok(BlastWatch { id, start, len, max_hits, sent: false })
+}
+
+fn poll_blast(w: &mut BlastWatch, cx: &mut App) -> Option<Out> {
+    let manager = tasks::manager(cx);
+    let m = manager.read(cx);
+    let Some(task) = m.task(w.id) else {
+        return Some(Err(if w.sent { "The user stopped the search in Edict." } else { "The user declined the search." }.into()));
+    };
+    match &task.status {
+        TaskStatus::Draft | TaskStatus::Waiting => None,
+        TaskStatus::Queued | TaskStatus::Running | TaskStatus::Cancelling => {
+            w.sent = true;
+            None
+        }
+        TaskStatus::Failed(e) => Some(Err(format!("The BLAST search failed: {e}"))),
+        TaskStatus::Cancelled => Some(Err("The BLAST search was cancelled in Edict.".into())),
+        TaskStatus::Done => {
+            let res = task.output.clone().and_then(|o| o.downcast::<crate::blast::BlastResults>().ok());
+            Some(res.map(|r| pretty(&blast_report(&r, w))).ok_or_else(|| "The search finished without results".to_string()))
+        }
+    }
+}
+
+/// The hits for the agent, best first, with where each matches in the document.
+fn blast_report(r: &crate::blast::BlastResults, w: &BlastWatch) -> Value {
+    // Query positions are 1-based within the bases sent; the document's may wrap.
+    let in_doc = |q: usize| (w.start + q - 1) % w.len.max(1) + 1;
+    let hits: Vec<Value> = r
+        .hits
+        .iter()
+        .take(w.max_hits)
+        .map(|h| {
+            let best = h.hsps.iter().min_by(|a, b| a.evalue.total_cmp(&b.evalue));
+            let mut v = json!({
+                "accession": h.accession_version(),
+                "title": h.title(),
+                "organism": h.first().and_then(|d| d.sciname.clone()),
+                "taxid": h.first().and_then(|d| d.taxid),
+                "subject_length": h.len,
+                "matches": h.hsps.len(),
+            });
+            if let Some(p) = best {
+                let (qs, qe) = p.query_span();
+                v["best"] = json!({
+                    "evalue": p.evalue,
+                    "bit_score": p.bit_score,
+                    "identity_percent": (p.identity_pct() * 10.0).round() / 10.0,
+                    "align_length": p.align_len,
+                    "gaps": p.gaps,
+                    "strand": p.strand(),
+                    "document_start": in_doc(qs),
+                    "document_end": in_doc(qe),
+                    "subject_start": p.hit_from,
+                    "subject_end": p.hit_to,
+                });
+            }
+            v
+        })
+        .collect();
+    json!({
+        "rid": r.rid,
+        "report": r.report_url(),
+        "program": r.program,
+        "database": r.database,
+        "query_length": r.query_len,
+        "hits_found": r.hits.len(),
+        "hits": hits,
+        "message": r.message,
+        "note": "The full results stay in Edict's task list, where the user can turn matches into features.",
+    })
 }
 
 // ----- reading -----------------------------------------------------------------------

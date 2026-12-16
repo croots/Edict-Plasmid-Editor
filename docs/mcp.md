@@ -79,28 +79,32 @@ inside it) or its file name. If none is given, the tool uses the file in the fro
 | `set_topology` | Make a sequence circular or linear. |
 | `list_plugins` | The installed plugins: their actions, settings with defaults, and what the agent is allowed to do with each. |
 | `run_plugin` | Run a plugin action on a region (start and end, or the whole sequence) or on a feature, with settings. It runs as a task, like one you start, and the call returns its results: features found, with where they would go and which are already there, or a structure's chains and confidence. |
+| `blast` | BLAST the bases, all or a range, at NCBI, with program, database, organisms, E-value and hit limits. It runs as a BLAST task and returns the hits, best first: accession, title, organism, E-value, identity, and where each matches in the document. The full results stay in the task list. |
 
 ## Permissions
 
 Settings → Agents sets what agents may do, tool by tool and plugin by plugin.
-Change-making tools and plugins have four levels:
+The levels:
 
 | Level | What happens |
 |---|---|
 | Deny | The agent may not use it, and is told so. |
 | Read only | The agent may try it and is told what would change, but nothing is applied. A plugin runs, and the agent sees its results, but nothing is added to the file. The results wait in the task list for you. |
-| Ask | Each change waits for you. If a terminal tab is in front, a dialog comes up over it; otherwise the request goes into the task list, marked "Waiting for you", like a queued BLAST search. For a plugin, the run's own results dialog is where you decide: Add or Attach applies it, Dismiss turns it down. |
+| Ask run | For BLAST, which changes nothing but sends your bases to NCBI. The search's dialog comes up with the agent's options filled in, and nothing is sent until you press Run. Decline turns it down; Later leaves it waiting in the task list. Once it has run, the results go back to the agent. |
+| Ask write | Each change waits for you. If a terminal tab is in front, a dialog comes up over it; otherwise the request goes into the task list, marked "Waiting for you", like a queued BLAST search. For a plugin, the run's own results dialog is where you decide: Add or Attach applies it, Dismiss turns it down. |
 | Write | Applied straight away. |
 
-Reading tools are only Allow or Deny. By default reading is allowed, and changes and
-plugins are Ask. The approval dialog has an "Always allow this" link, which sets that
-tool to Write.
+Edits and plugins offer Deny, Read only, Ask write and Write, and default to Ask write.
+BLAST offers Deny, Ask run and Allow, and defaults to Ask run. Reading tools are only
+Allow or Deny, and default to Allow. The approval dialog has an "Always allow this"
+link, which sets that tool to Write.
 
-While a change waits for you, the agent's call waits too, so the agent pauses until you
-decide. Its other calls are still answered.
+While a request waits for you, the agent's call waits too, so the agent pauses until
+you decide (and, for BLAST, until NCBI answers). Its other calls are still answered.
 
-The levels are saved in `settings.conf` as `mcp.<tool> = deny|read|ask|write`, and for
-plugins `mcp.plugin:<id> = …`. Only levels that differ from the default are written.
+The levels are saved in `settings.conf` as `mcp.<tool> = deny|read|askrun|ask|write`,
+and for plugins `mcp.plugin:<id> = …`. Only levels that differ from the default are
+written.
 
 ## What the agent's changes look like
 

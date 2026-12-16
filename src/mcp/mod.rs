@@ -43,7 +43,7 @@ the front tab. Every change is one undo step in Edict and is recorded in the fil
 user's name and the model you give; changes are not saved to disk until the user saves. The user decides \
 what you may do, per tool and per plugin: a call may be refused, may only say what it would have done \
 (read only), may wait while the user approves or declines it in Edict, or may go straight through. A call \
-that waits on the user, or on a plugin run, can take a while; that is expected.";
+that waits on the user, a plugin run or a BLAST search at NCBI can take minutes; that is expected.";
 
 /// Where a call's answer goes: the text for the agent, or an error to show it.
 pub type Reply = std::sync::mpsc::Sender<Result<String, String>>;

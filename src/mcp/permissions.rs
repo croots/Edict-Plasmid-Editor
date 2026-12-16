@@ -5,12 +5,14 @@
 //! - Read only: it runs and the agent sees what it gives back, but nothing is
 //!   applied. A change is described rather than made; a plugin runs and its results
 //!   come back without being added to the file.
-//! - Ask: as Write, once the user says yes. The question pops up over the app while
-//!   a terminal is the front tab, and waits in the task list otherwise.
+//! - Ask run: the user says whether it may start; what it gives back then goes to
+//!   the agent. For a search, which changes nothing but sends the sequence out.
+//! - Ask write: as Write, once the user says yes to the change.
 //! - Write: applied straight away.
 //!
-//! Tools that only read have no change to hold back, so they are only allowed or
-//! denied.
+//! A question pops up over the app while a terminal is the front tab, and waits in
+//! the task list otherwise. Tools that only read have no change to hold back, so they
+//! are only allowed or denied.
 
 use crate::settings::Settings;
 
@@ -18,17 +20,19 @@ use crate::settings::Settings;
 pub enum Permission {
     Deny,
     ReadOnly,
+    AskRun,
     Ask,
     Write,
 }
 
 impl Permission {
-    pub const ALL: [Permission; 4] = [Permission::Deny, Permission::ReadOnly, Permission::Ask, Permission::Write];
+    pub const ALL: [Permission; 5] = [Permission::Deny, Permission::ReadOnly, Permission::AskRun, Permission::Ask, Permission::Write];
 
     pub fn key(self) -> &'static str {
         match self {
             Permission::Deny => "deny",
             Permission::ReadOnly => "read",
+            Permission::AskRun => "askrun",
             Permission::Ask => "ask",
             Permission::Write => "write",
         }
@@ -42,7 +46,8 @@ impl Permission {
         match self {
             Permission::Deny => "Deny",
             Permission::ReadOnly => "Read only",
-            Permission::Ask => "Ask",
+            Permission::AskRun => "Ask run",
+            Permission::Ask => "Ask write",
             Permission::Write => "Write",
         }
     }
@@ -57,6 +62,9 @@ pub enum Kind {
     Edit,
     /// Runs a plugin, which may add to a document.
     Plugin,
+    /// Sends a sequence to an outside service and reads back what it finds, changing
+    /// nothing: denied, asked before it runs, or allowed (stored as Write).
+    Search,
 }
 
 impl Kind {
@@ -64,6 +72,7 @@ impl Kind {
         match self {
             Kind::Read => Permission::Write,
             Kind::Edit | Kind::Plugin => Permission::Ask,
+            Kind::Search => Permission::AskRun,
         }
     }
 
@@ -71,16 +80,29 @@ impl Kind {
     pub fn choices(self) -> &'static [Permission] {
         match self {
             Kind::Read => &[Permission::Deny, Permission::Write],
-            Kind::Edit | Kind::Plugin => &Permission::ALL,
+            Kind::Edit | Kind::Plugin => &[Permission::Deny, Permission::ReadOnly, Permission::Ask, Permission::Write],
+            Kind::Search => &[Permission::Deny, Permission::AskRun, Permission::Write],
         }
     }
 
-    /// A level's name on this kind of tool: a reading tool is allowed, not "Write".
+    /// A level's name on this kind of tool: a tool that changes nothing is allowed,
+    /// not "Write".
     pub fn label(self, p: Permission) -> &'static str {
         match (self, p) {
-            (Kind::Read, Permission::Deny) => "Deny",
-            (Kind::Read, _) => "Allow",
+            (Kind::Read | Kind::Search, Permission::Write) => "Allow",
             (_, p) => p.label(),
+        }
+    }
+
+    /// The nearest level this kind offers.
+    fn fit(self, p: Permission) -> Permission {
+        match (self, p) {
+            (_, Permission::Deny) => Permission::Deny,
+            (Kind::Read, _) => Permission::Write,
+            (Kind::Search, Permission::ReadOnly | Permission::Write) => Permission::Write,
+            (Kind::Search, _) => Permission::AskRun,
+            (_, Permission::AskRun) => Permission::Ask,
+            (_, p) => p,
         }
     }
 }
@@ -100,6 +122,7 @@ pub const TOOLS: &[(&str, Kind, &str)] = &[
     ("edit_feature", Kind::Edit, "Change features"),
     ("remove_feature", Kind::Edit, "Remove features"),
     ("set_topology", Kind::Edit, "Make a sequence circular or linear"),
+    ("blast", Kind::Search, "BLAST a sequence at NCBI"),
 ];
 
 pub fn kind_of(tool: &str) -> Option<Kind> {
@@ -113,13 +136,9 @@ pub fn plugin_key(id: &str) -> String {
 
 /// The level for `key` (a tool name, or [`plugin_key`]), or its kind's default.
 pub fn get(settings: &Settings, key: &str, kind: Kind) -> Permission {
-    let set = settings.mcp.get(key).and_then(|v| Permission::parse(v));
-    match (kind, set) {
-        // A reading tool has no read-only or ask level: anything but Deny allows it.
-        (Kind::Read, Some(Permission::Deny)) => Permission::Deny,
-        (Kind::Read, Some(_)) => Permission::Write,
-        (_, Some(p)) => p,
-        (_, None) => kind.default_permission(),
+    match settings.mcp.get(key).and_then(|v| Permission::parse(v)) {
+        Some(p) => kind.fit(p),
+        None => kind.default_permission(),
     }
 }
 
@@ -128,19 +147,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn levels_default_by_kind_and_read_tools_only_allow_or_deny() {
+    fn levels_default_by_kind_and_fit_what_the_kind_offers() {
         let mut s = Settings::default();
         assert_eq!(get(&s, "get_sequence", Kind::Read), Permission::Write);
         assert_eq!(get(&s, "insert_bases", Kind::Edit), Permission::Ask);
         assert_eq!(get(&s, "plugin:x", Kind::Plugin), Permission::Ask);
+        assert_eq!(get(&s, "blast", Kind::Search), Permission::AskRun);
         s.mcp.insert("get_sequence".into(), "ask".into());
         assert_eq!(get(&s, "get_sequence", Kind::Read), Permission::Write);
         s.mcp.insert("get_sequence".into(), "deny".into());
         assert_eq!(get(&s, "get_sequence", Kind::Read), Permission::Deny);
         s.mcp.insert("insert_bases".into(), "read".into());
         assert_eq!(get(&s, "insert_bases", Kind::Edit), Permission::ReadOnly);
+        s.mcp.insert("insert_bases".into(), "askrun".into());
+        assert_eq!(get(&s, "insert_bases", Kind::Edit), Permission::Ask);
         s.mcp.insert("insert_bases".into(), "nonsense".into());
         assert_eq!(get(&s, "insert_bases", Kind::Edit), Permission::Ask);
+        s.mcp.insert("blast".into(), "ask".into());
+        assert_eq!(get(&s, "blast", Kind::Search), Permission::AskRun);
+        s.mcp.insert("blast".into(), "write".into());
+        assert_eq!(get(&s, "blast", Kind::Search), Permission::Write);
+        for k in [Kind::Read, Kind::Edit, Kind::Plugin, Kind::Search] {
+            assert!(k.choices().contains(&k.default_permission()));
+            for p in Permission::ALL {
+                assert!(k.choices().contains(&k.fit(p)), "{k:?} {p:?}");
+            }
+        }
     }
 
     #[test]

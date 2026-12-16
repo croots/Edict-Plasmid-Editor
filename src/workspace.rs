@@ -1813,10 +1813,12 @@ impl Workspace {
 
         let mut reading = div().flex().flex_col();
         let mut editing = div().flex().flex_col();
+        let mut searching = div().flex().flex_col();
         for &(tool, kind, about) in perm::TOOLS {
             let r = row(tool.to_string(), kind, about.to_string(), Some(tool.to_string()), cx);
             match kind {
                 Kind::Read => reading = reading.child(r),
+                Kind::Search => searching = searching.child(r),
                 _ => editing = editing.child(r),
             }
         }
@@ -1847,16 +1849,20 @@ impl Workspace {
             .child(small(status.into()))
             .child(small(format!(
                 "{}: the agent may not use it. {}: it may try, and sees what would change, but nothing is applied. \
-                 {}: each change waits for you in a dialog, up front when a terminal is, or in the task list. {}: applied straight away.",
+                 {}: each change waits for you in a dialog, up front when a terminal is, or in the task list. \
+                 {}: a search waits for you to run it, and its results go to the agent. {}: done straight away.",
                 Permission::Deny.label(),
                 Permission::ReadOnly.label(),
                 Permission::Ask.label(),
+                Permission::AskRun.label(),
                 Permission::Write.label(),
             )))
             .child(heading("READING"))
             .child(reading)
             .child(heading("EDITING"))
             .child(editing)
+            .child(heading("SEARCHING"))
+            .child(searching)
             .child(heading("PLUGINS"))
             .child(plugin_rows)
     }

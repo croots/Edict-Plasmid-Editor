@@ -317,7 +317,7 @@ impl TaskManager {
     /// locked.
     pub fn submit(&mut self, id: TaskId, runner: Box<dyn TaskRunner>, lock: Option<(usize, usize)>, cx: &mut Context<Self>) -> Result<()> {
         let Some(t) = self.task_mut(id) else { bail!("no such task") };
-        if t.status != TaskStatus::Draft {
+        if !matches!(t.status, TaskStatus::Draft | TaskStatus::Waiting) {
             bail!("already started");
         }
         if let Some((s, e)) = lock {
