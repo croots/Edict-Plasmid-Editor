@@ -10,6 +10,7 @@ use gpui::{
 };
 
 use super::{TabContent, TreeEntry, Workspace};
+use crate::ellipsis::ellipsized;
 use crate::files;
 use crate::model::{self, Document};
 use crate::text_input::{InputEvent, TextInput};
@@ -130,6 +131,8 @@ impl Workspace {
                     div()
                         .flex_1()
                         .min_w_0()
+                        // Inside the row's 24 px, so the list doesn't cut the field's border off.
+                        .h(px(22.0))
                         .on_mouse_down_out(cx.listener(|this, _, window, cx| this.commit_edit(window, cx)))
                         .child(edit.input.clone()),
                 )
@@ -146,7 +149,7 @@ impl Workspace {
             .when(selected && !active, |d| d.bg(theme::hover()))
             .when(selected && focused, |d| d.border_1().border_color(theme::accent().opacity(0.6)))
             .hover(|s| s.bg(theme::hover()))
-            .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().child(name))
+            .child(div().min_w_0().child(ellipsized(name)))
             .on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()))
             .drag_over::<DraggedEntry>(move |s, _, _, _| if is_dir { s.bg(theme::accent().opacity(0.22)) } else { s })
             .on_drop(cx.listener(move |this, d: &DraggedEntry, window, cx| this.move_entry(&d.path, &target, window, cx)))
@@ -352,7 +355,7 @@ impl Workspace {
 
     fn start_edit(&mut self, kind: EditKind, text: String, select: std::ops::Range<usize>, window: &mut Window, cx: &mut Context<Self>) {
         let placeholder = if matches!(kind, EditKind::NewFolder(_)) { "folder name" } else { "name.edna" };
-        let input = cx.new(|cx| TextInput::new(text, placeholder, cx));
+        let input = cx.new(|cx| TextInput::new(text, placeholder, cx).fill_height());
         let _sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
             if matches!(ev, InputEvent::Submit) {
                 this.commit_edit(window, cx);

@@ -128,6 +128,8 @@ A reference to what Edict does today and how the source is laid out. The [README
 | `src/settings.rs` | Load and save the settings file. |
 | `src/primers.rs` | Primers, with no UI: the shared `primers.tsv` registry, the melting-temperature model (SantaLucia 1998 nearest-neighbour + salt correction, Primer3 defaults), binding-site search on both strands, Tm-targeted design, and the `primer_bind` features attached primers become. Unit-tested against primer3-py. |
 | `src/table.rs` | The table chrome the panes share: column widths, header and row, the check box and radio button. |
+| `src/ellipsis.rs` | Text shortened with "…" that reliably fits its box: `ellipsized`, an element that shortens itself when painted, and `one_line()` for table cells. gpui's own `truncate()` can clip mid-letter instead. |
+| `src/scrollbar.rs` | The thin bar under a sideways-scrolling strip (the tab strip, the primer previews) showing that it scrolls, and where. |
 | `src/cloning/` | Cloning reactions, with no UI: parts and digests (`mod.rs`), PCR products from the primer registry (`pcr.rs`), which parts ligate and in what orders (`golden_gate.rs`), and turning an assembly back into a sequence with its features and junction marks (`product.rs`). Unit-tested. |
 | `src/tools/` | Tool views: the registry behind the Tools ▾ menu, built-in and plugin (`mod.rs`), and the Golden Gate Assembly view — mix, inputs, PCR, products, previews and the files they become (`golden_gate.rs`). |
 | `src/primer_view.rs` | The Primers pane: the registry list (with file-only primers to adopt), the design detail (fields, stats, Tm, reaction conditions, polymerase profile), the binding-site and restriction-site previews, the document binding sites, and the detach-on-delete prompt. |

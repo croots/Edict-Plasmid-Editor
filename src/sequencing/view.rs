@@ -12,6 +12,7 @@ use gpui::{
 };
 
 use super::{colour, compare, import, megabytes, pileup_view, traces, MarkKind};
+use crate::ellipsis::{ellipsized, OneLine};
 use crate::editor::{editor_font, thousands, SeqEditor};
 use crate::model::Feature;
 use crate::seq::call::{flags, Kind, Level, Status, Variant};
@@ -690,7 +691,7 @@ impl SequencingView {
                                         .text_color(theme::muted_text())
                                         .child(if sanger { format!("{} tr", v.depth) } else { format!("{}×", thousands(v.depth as usize)) }),
                                 )
-                                .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_xs().child(effect))
+                                .child(div().flex_1().min_w_0().min_w_0().text_xs().child(ellipsized(effect)))
                                 .child(col(110.0, div()).text_xs().text_color(theme::muted_text()).child(fl))
                                 .child(col(70.0, div()).text_xs().child(status_badge(v.status)))
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -806,7 +807,7 @@ impl SequencingView {
                             .child(col(72.0, div()).text_right().child(thousands(row.pos + 1)))
                             .child(col(110.0, div()).font(editor_font()).text_xs().child(change.clone()))
                             .child(col(56.0, div()).text_xs().text_right().text_color(theme::muted_text()).child(format!("{} of {}", row.called(), row.cells.len())))
-                            .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_xs().child(effect));
+                            .child(div().flex_1().min_w_0().min_w_0().text_xs().child(ellipsized(effect)));
                         for (c, cell) in row.cells.iter().enumerate() {
                             let base = col(CELL_W, div()).text_xs().text_right();
                             el = el.child(match cell {
@@ -927,7 +928,7 @@ impl SequencingView {
                     .px_2()
                     .py_1()
                     .text_xs()
-                    .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(lines.join(" · ")))
+                    .child(div().flex_1().min_w_0().min_w_0().child(ellipsized(lines.join(" · "))))
                     .when(status != Status::Applied, |d| {
                         d.child(
                             small_button("seq-accept", if status == Status::Accepted { "Accepted ✓" } else { "Accept (a)" })
@@ -1099,7 +1100,7 @@ fn status_badge(s: Status) -> impl IntoElement {
 }
 
 fn col(w: f32, d: gpui::Div) -> gpui::Div {
-    d.w(px(w)).flex_none().overflow_hidden().whitespace_nowrap().text_ellipsis()
+    d.w(px(w)).flex_none().one_line()
 }
 
 fn table_row() -> gpui::Div {

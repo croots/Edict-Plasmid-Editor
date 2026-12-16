@@ -4,17 +4,20 @@
 //! binds the open document, each with a button to attach or detach it.
 
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
     canvas, div, fill, point, prelude::*, px, relative, size, App, Bounds, Context, Entity, FocusHandle, FontWeight, Hsla,
-    KeyDownEvent, Pixels, SharedString, Subscription, Window,
+    ElementId, KeyDownEvent, Pixels, ScrollHandle, SharedString, Subscription, Window,
 };
 
+use crate::ellipsis::ellipsized;
 use crate::editor::{cut_colour, editor_font, paint_text, SeqEditor};
 use crate::enzymes::{self, Site};
 use crate::primers::{self, Attached, Conditions, Library, Polymerase, Primer};
+use crate::scrollbar;
 use crate::settings;
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme;
@@ -74,6 +77,9 @@ pub struct PrimerView {
     focus: FocusHandle,
     /// The pane width at the last layout, to choose side-by-side or stacked.
     width: Rc<Cell<f32>>,
+    /// The sideways scroll of each sequence preview, by its element id, so the
+    /// scroll bar under it can show where it is.
+    scrolls: RefCell<HashMap<ElementId, ScrollHandle>>,
     _subs: Vec<Subscription>,
 }
 
@@ -142,6 +148,7 @@ impl PrimerView {
             zoom_raw: zoom,
             focus: cx.focus_handle(),
             width: Rc::new(Cell::new(f32::INFINITY)),
+            scrolls: RefCell::default(),
             _subs: subs,
         };
         view.sync_inputs(cx);
@@ -151,6 +158,13 @@ impl PrimerView {
     /// A length in unzoomed pixels, scaled by the pane's zoom.
     fn z(&self, v: f32) -> Pixels {
         px(v * self.zoom)
+    }
+
+    /// The scroll of the sideways strip `id`, the same handle every frame.
+    fn scroll_handle(&self, id: impl Into<ElementId>) -> (ElementId, ScrollHandle) {
+        let id = id.into();
+        let handle = self.scrolls.borrow_mut().entry(id.clone()).or_default().clone();
+        (id, handle)
     }
 
     /// Zoom by `steps` (fractional from a touchpad); saved once the snapped factor moves.
@@ -434,11 +448,9 @@ impl PrimerView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
+                            .min_w_0()
                             .when(selected, |d| d.text_color(theme::accent()).font_weight(FontWeight::SEMIBOLD))
-                            .child(if p.name.is_empty() { SharedString::from("(unnamed)") } else { p.name.clone().into() }),
+                            .child(ellipsized(if p.name.is_empty() { SharedString::from("(unnamed)") } else { p.name.clone().into() })),
                     )
                     .child(
                         div()
@@ -498,10 +510,8 @@ impl PrimerView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(if a.name.is_empty() { SharedString::from("(unnamed)") } else { a.name.clone().into() }),
+                            .min_w_0()
+                            .child(ellipsized(if a.name.is_empty() { SharedString::from("(unnamed)") } else { a.name.clone().into() })),
                     )
                     .child(div().flex_none().text_xs().text_color(theme::muted_text()).child(tm.map_or_else(|| format!("{} nt", a.binding.len()), |t| format!("{t:.1}°"))))
                     .child(
@@ -821,6 +831,8 @@ impl PrimerView {
             let on = self.enzymes == f;
             div()
                 .id(("primer-enz-filter", f as usize))
+                // The heading beside them is larger; the chips match the polymerase ones.
+                .text_xs()
                 .px_2()
                 .py(self.z(1.0))
                 .rounded_full()
@@ -869,7 +881,8 @@ impl PrimerView {
             // The strands, or an enzyme label running past their end, whichever is wider.
             let label_end = sites.iter().map(|s| (s.start as f32 + enzymes::all()[s.enzyme].name.len() as f32 * LABEL_FS / BASE_FS) * cw).fold(0.0, f32::max);
             let w = 2.0 * PAD * zoom + (product.len() as f32 * cw).max(label_end);
-            h_scroll("primer-site-preview", canvas(|_, _, _| (), move |bounds, _, window, cx| paint_preview(bounds, &p, tail_len, &sv, zoom, cw, window, cx)).w(px(w)).h(self.z(74.0)))
+            let (id, handle) = self.scroll_handle("primer-site-preview");
+            h_scroll(id, handle, canvas(|_, _, _| (), move |bounds, _, window, cx| paint_preview(bounds, &p, tail_len, &sv, zoom, cw, window, cx)).w(px(w)).h(self.z(74.0)))
         });
 
         div()
@@ -974,8 +987,10 @@ impl PrimerView {
                 let mmset: std::collections::HashSet<usize> = b.mismatches.iter().copied().collect();
                 let zoom = self.zoom;
                 let w = binding_width(l, zoom, cw);
+                let (id, handle) = self.scroll_handle(("primer-bind-preview", b.start * 2 + b.forward as usize));
                 let preview = h_scroll(
-                    ("primer-bind-preview", b.start * 2 + b.forward as usize),
+                    id,
+                    handle,
                     canvas(|_, _, _| (), move |bounds, _, window, cx| paint_binding(bounds, &top, &bottom, &mmset, zoom, cw, window, cx)).w(px(w)).h(self.z(52.0)),
                 );
 
@@ -1083,12 +1098,12 @@ const LINE_H: f32 = 17.0;
 const PAD: f32 = 8.0;
 
 /// A strip that scrolls sideways when its content (a strand preview drawn at full
-/// size) is wider than the pane. Only Shift+wheel or a sideways swipe scrolls it,
-/// so the ordinary wheel keeps scrolling the panel past it.
-fn h_scroll(id: impl Into<gpui::ElementId>, content: impl IntoElement) -> gpui::Stateful<gpui::Div> {
-    let mut d = div().id(id).w_full().flex_none().overflow_x_scroll().child(content);
+/// size) is wider than the pane, with a bar under it while it does. Only Shift+wheel
+/// or a sideways swipe scrolls it, so the ordinary wheel keeps scrolling the panel past it.
+fn h_scroll(id: impl Into<ElementId>, handle: ScrollHandle, content: impl IntoElement) -> gpui::Div {
+    let mut d = div().id(id).w_full().pb(px(6.0)).overflow_x_scroll().track_scroll(&handle).child(content);
     d.style().restrict_scroll_to_axis = Some(true);
-    d
+    div().relative().w_full().flex_none().child(d).child(scrollbar::horizontal(&handle))
 }
 
 /// Left inset of a binding preview: room for the 5' label before the first base.

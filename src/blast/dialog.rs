@@ -10,6 +10,7 @@ use gpui::{
 
 use super::results::{self, Column};
 use super::{BlastResults, BlastRunner, Options, Program};
+use crate::ellipsis::{ellipsized, OneLine};
 use crate::editor::{editor_font, thousands, SeqEditor};
 use crate::settings;
 use crate::tasks::{self, LogKind, TaskId, TaskStatus};
@@ -480,7 +481,7 @@ impl BlastView {
                             .when(this.open == Some(ix), |d| d.bg(theme::active()))
                             .hover(|s| s.bg(theme::hover()))
                             .children(Column::ALL.iter().map(|&c| {
-                                cell(c, div()).overflow_hidden().whitespace_nowrap().text_ellipsis().child(c.cell(hit, res2.query_len))
+                                cell(c, div()).one_line().child(c.cell(hit, res2.query_len))
                             }))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.open = Some(ix);
@@ -821,9 +822,9 @@ impl Render for BlastView {
                     .border_b_1()
                     .border_color(theme::border())
                     .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child("BLAST"))
-                    .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_sm().text_color(theme::muted_text()).child(
+                    .child(div().flex_1().min_w_0().min_w_0().text_sm().text_color(theme::muted_text()).child(ellipsized(
                         if matches!(status, TaskStatus::Draft) { self.region.describe() } else { title },
-                    ))
+                    )))
                     .child(div().text_xs().text_color(theme::muted_text()).child(status.label())),
             )
             .child(

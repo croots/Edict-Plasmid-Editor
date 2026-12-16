@@ -14,6 +14,7 @@ use super::form::{FormEvent, SettingsForm};
 use super::manifest::Action;
 use super::runner::{PluginOutput, PluginRunner, Produced, ProposedFeature, Scratch};
 use super::{Plugin, ResolvedEnv};
+use crate::ellipsis::ellipsized;
 use crate::editor::{thousands, EditorEvent, SeqEditor, Selection};
 use crate::model::{Document, Feature};
 use crate::edna::{self, ChainLinking, StructureFormat};
@@ -1119,9 +1120,9 @@ impl Render for PluginView {
                     .border_color(theme::border())
                     .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(self.plugin.manifest.name.clone()))
                     .child(
-                        div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_sm().text_color(theme::muted_text()).child(
+                        div().flex_1().min_w_0().min_w_0().text_sm().text_color(theme::muted_text()).child(ellipsized(
                             if matches!(status, TaskStatus::Draft) { self.action.label.trim_end_matches('…').to_string() } else { title },
-                        ),
+                        )),
                     )
                     .child(div().text_xs().text_color(theme::muted_text()).child(status.label())),
             )

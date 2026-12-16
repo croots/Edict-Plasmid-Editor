@@ -12,6 +12,7 @@ use gpui::{
     KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Point, SharedString, Subscription, Window,
 };
 
+use crate::ellipsis::ellipsized;
 use crate::cloning::{self, golden_gate as gg, pcr, product, Part, Source};
 use crate::enzymes;
 use crate::map::{self, MapMode, Tone};
@@ -1164,7 +1165,7 @@ impl GoldenGateView {
                             .flex()
                             .flex_col()
                             .text_color(theme::muted_text())
-                            .children(r.components.iter().map(|c| div().overflow_hidden().text_ellipsis().child(c.label()))),
+                            .children(r.components.iter().map(|c| div().min_w_0().child(ellipsized(c.label())))),
                     ))
                     .child(col(OutCol::Length, div().child(crate::editor::thousands(r.product.len()))))
                     .child(col(
@@ -1224,11 +1225,7 @@ impl GoldenGateView {
                     } else {
                         // The tool's point: fill it, the way the app's other primary
                         // actions are filled.
-                        button("create", if kept == 1 { "Create 1 file".to_string() } else { format!("Create {kept} files") })
-                            .bg(theme::accent())
-                            .border_color(theme::accent())
-                            .text_color(theme::app_bg())
-                            .hover(|s| s.bg(theme::accent().opacity(0.85)))
+                        primary_button("create", if kept == 1 { "Create 1 file".to_string() } else { format!("Create {kept} files") })
                             .on_click(cx.listener(|this, _, window, cx| this.create_files(window, cx)))
                     }),
             )
@@ -1388,11 +1385,7 @@ impl GoldenGateView {
             .child(div().flex_1())
             .child(cancel)
             .child(
-                button("picker-next", "Fragments →")
-                    .bg(theme::accent())
-                    .border_color(theme::accent())
-                    .text_color(theme::app_bg())
-                    .hover(|s| s.bg(theme::accent().opacity(0.85)))
+                primary_button("picker-next", "Fragments →")
                     .on_click(cx.listener(|this, _, _, cx| this.set_step(Step::Fragments, cx))),
             );
         (body.into_any_element(), footer.into_any_element())
@@ -1435,7 +1428,7 @@ impl GoldenGateView {
             me.update(cx, |this, cx| this.toggle_fragment(at, i, cx)).ok();
         });
         let mode = if d.circular { MapMode::Circular } else { MapMode::Linear };
-        let height = if mode == MapMode::Circular { 320.0 } else { 180.0 };
+        let height = if mode == MapMode::Circular { 320.0 } else { 260.0 };
         let map_box = div()
             .flex_none()
             .h(px(height))
@@ -1604,11 +1597,7 @@ impl GoldenGateView {
             }))
             .child(cancel)
             .child(
-                button("picker-done", if queued > 0 { "Next file →" } else { "Done" })
-                    .bg(theme::accent())
-                    .border_color(theme::accent())
-                    .text_color(theme::app_bg())
-                    .hover(|s| s.bg(theme::accent().opacity(0.85)))
+                primary_button("picker-done", if queued > 0 { "Next file →" } else { "Done" })
                     .on_click(cx.listener(|this, _, window, cx| this.close_picker(window, cx))),
             );
         (body.into_any_element(), footer.into_any_element())
@@ -1706,7 +1695,7 @@ impl GoldenGateView {
                         .gap_1()
                         .text_sm()
                         .child(div().flex_none().text_color(fill).child(if c.flipped { "←" } else { "→" }))
-                        .child(div().min_w_0().overflow_hidden().text_ellipsis().whitespace_nowrap().child(c.name.clone()))
+                        .child(div().min_w_0().child(ellipsized(c.name.clone())))
                         // The slot it fills, so alternatives for one slot read alike.
                         .children(c.group.map(|r| {
                             div()
@@ -1728,10 +1717,8 @@ impl GoldenGateView {
                     div()
                         .text_color(theme::muted_text())
                         .text_size(px(9.0))
-                        .overflow_hidden()
-                        .text_ellipsis()
-                        .whitespace_nowrap()
-                        .child(c.features.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(", "))
+                        .min_w_0()
+                        .child(ellipsized(c.features.iter().map(|f| f.to_string()).collect::<Vec<_>>().join(", ")))
                 }))
         };
 
@@ -1831,7 +1818,7 @@ impl GoldenGateView {
                         .flex()
                         .flex_col()
                         .text_color(theme::muted_text())
-                        .children(c.features.iter().map(|f| div().overflow_hidden().text_ellipsis().child(f.clone()))),
+                        .children(c.features.iter().map(|f| div().min_w_0().child(ellipsized(f.clone())))),
                 ))
         });
 
@@ -1913,11 +1900,7 @@ impl GoldenGateView {
                     .text_xs()
                     .child(div().flex_1())
                     .child(
-                        button("assembly-close", "Close")
-                            .bg(theme::accent())
-                            .border_color(theme::accent())
-                            .text_color(theme::app_bg())
-                            .hover(|s| s.bg(theme::accent().opacity(0.85)))
+                        primary_button("assembly-close", "Close")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.assembly_view = None;
                                 cx.notify();
@@ -2229,6 +2212,17 @@ fn button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> gpu
     bare_button(id, label).cursor_pointer().hover(|s| s.bg(theme::hover()))
 }
 
+/// The step's main action, filled the way the app's other primary actions are. Built
+/// on the bare button: an element takes one hover style, and this one has its own.
+fn primary_button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
+    bare_button(id, label)
+        .cursor_pointer()
+        .bg(theme::accent())
+        .border_color(theme::accent())
+        .text_color(theme::app_bg())
+        .hover(|s| s.bg(theme::accent().opacity(0.85)))
+}
+
 /// The same button with nothing to do: no pointer, no hover, dimmed, as the rest of
 /// the app draws a control that is there but inert.
 fn inert_button(id: impl Into<gpui::ElementId>, label: impl Into<SharedString>) -> gpui::Stateful<gpui::Div> {
@@ -2328,7 +2322,7 @@ impl Column for FragCol {
     fn width(self) -> Option<f32> {
         match self {
             FragCol::Pick => Some(12.0),
-            FragCol::Name => Some(44.0),
+            FragCol::Name => Some(64.0),
             FragCol::Group => Some(50.0),
             FragCol::Span => Some(110.0),
             FragCol::Length => Some(64.0),
@@ -2366,7 +2360,9 @@ impl Column for OutCol {
             OutCol::Topology => Some(60.0),
             OutCol::Ends => Some(140.0),
             OutCol::Note => Some(160.0),
-            OutCol::Preview => Some(70.0),
+            // Room for the Assembly button with a little to spare: its label is in the
+            // UI font, whose width varies by system.
+            OutCol::Preview => Some(88.0),
         }
     }
 

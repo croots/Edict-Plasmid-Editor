@@ -193,9 +193,10 @@ fn lane_end(lane_v: &[f32]) -> f32 {
 }
 
 /// Left edge of a linear map's label along the backbone: centred on its glyph, kept
-/// inside a pane `width` wide.
+/// inside a pane `width` wide with a margin, so it doesn't run into the pane's edge.
 fn linear_label_u(it: &Placed, w: f32, width: f32) -> f32 {
-    (it.center() - w / 2.0).min(width - PAD - 2.0 - w).max(2.0 - PAD)
+    const MARGIN: f32 = 8.0;
+    (it.center() - w / 2.0).min(width - PAD - MARGIN - w).max(MARGIN - PAD)
 }
 
 fn linear_label_rows(placement: &Placement, labels: &[String], char_w: f32, width: f32) -> Vec<usize> {
@@ -1043,7 +1044,25 @@ pub fn preview(p: Preview) -> impl IntoElement {
             let font_id = ts.resolve_font(&editor::editor_font());
             let label_char_w: f32 = ts.advance(font_id, px(LABEL_SIZE), 'A').map(|s| s.width.into()).unwrap_or(LABEL_SIZE * 0.6);
             let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-            let geo = (len > 0 && w >= 80.0 && h >= 60.0).then(|| Rc::new(Geo::compute(mode, &features, &[], len, w, h, label_char_w)));
+            let geo = (len > 0 && w >= 80.0 && h >= 60.0).then(|| {
+                let full = Rc::new(Geo::compute(mode, &features, &[], len, w, h, label_char_w));
+                // A preview has a fixed height and no scrolling: while it is too tall, drop
+                // the labels stacked furthest from the backbone and lay it out again, rather
+                // than cut through the outer lanes. Each pass drops at least one label. If
+                // even no labels won't fit, the full map is no worse, so it stays.
+                let mut geo = full.clone();
+                let mut shown: Option<Vec<Feature>> = None;
+                while mode == MapMode::Linear && geo.height > h {
+                    let rows = geo.placement.items.iter().zip(&geo.label_rows);
+                    let Some(top) = rows.clone().filter(|(it, _)| !geo.labels[it.feature].is_empty()).map(|(_, &r)| r).max() else { break };
+                    let shown = shown.get_or_insert_with(|| (*features).clone());
+                    for (it, _) in rows.filter(|&(_, &r)| r == top) {
+                        shown[it.feature].label.clear();
+                    }
+                    geo = Rc::new(Geo::compute(mode, shown, &[], len, w, h, label_char_w));
+                }
+                if geo.height > h { full } else { geo }
+            });
             (geo, window.insert_hitbox(bounds, HitboxBehavior::Normal))
         },
         move |bounds, (geo, hitbox), window, cx| {

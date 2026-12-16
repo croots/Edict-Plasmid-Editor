@@ -12,6 +12,7 @@ use gpui::{
 };
 
 use super::megabytes;
+use crate::ellipsis::ellipsized;
 use crate::editor::{editor_font, EditorEvent, SeqEditor};
 use crate::seq::{self, reads, Import, Platform, Progress, Run};
 use crate::tasks::{self, LogKind, Output, TaskCtx, TaskId, TaskRunner, TaskStatus};
@@ -393,7 +394,7 @@ impl ImportView {
                     .items_center()
                     .gap_2()
                     .text_sm()
-                    .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(seq::file_name(f)))
+                    .child(div().flex_1().min_w_0().min_w_0().child(ellipsized(seq::file_name(f))))
                     .child(div().text_xs().text_color(theme::muted_text()).child(megabytes(bytes)))
                     .child(
                         div()
@@ -595,7 +596,7 @@ impl Render for ImportView {
                     .border_b_1()
                     .border_color(theme::border())
                     .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(heading))
-                    .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().text_sm().text_color(theme::muted_text()).child(title))
+                    .child(div().flex_1().min_w_0().min_w_0().text_sm().text_color(theme::muted_text()).child(ellipsized(title)))
                     .child(div().text_xs().text_color(theme::muted_text()).child(status.label())),
             )
             .child(

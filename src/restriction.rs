@@ -2,6 +2,7 @@
 //! toggle to show its sites on the map and sequence, and a virtual digest of the
 //! shown enzymes as an agarose gel, whose fragments can be opened as new files.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
@@ -20,6 +21,11 @@ use crate::workspace::{queue_new_document, NewDocument};
 const ROW_H: f32 = 26.0;
 const FRAGMENT_ROW_H: f32 = 26.0;
 const GEL_W: f32 = 170.0;
+/// Below this digest width the gel goes above the fragment table: the table's fixed
+/// columns need about 320 px beside it.
+const DIGEST_NARROW: f32 = GEL_W + 330.0;
+/// The gel's height when it sits above the table.
+const GEL_STACKED_H: f32 = 300.0;
 
 /// Favorites until the user picks their own: the usual cloning enzymes.
 const DEFAULT_FAVORITES: &[&str] = &[
@@ -65,6 +71,9 @@ pub struct RestrictionView {
     /// Cuts per enzyme (by index into [`enzymes::all`]) for a document version.
     counts: Option<(u64, Rc<Vec<usize>>)>,
     counting: Option<(u64, Task<()>)>,
+    /// The digest's width at the last layout, to put the gel beside the fragment
+    /// table or, when there isn't room for both, above it.
+    digest_width: Rc<Cell<f32>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -94,6 +103,7 @@ impl RestrictionView {
             favorites,
             counts: None,
             counting: None,
+            digest_width: Rc::new(Cell::new(f32::INFINITY)),
             _subscriptions: subscriptions,
         };
         view.count(cx);
@@ -381,6 +391,22 @@ impl RestrictionView {
         let lane_label = names.join(" + ");
 
         let gel_fragments = fragments.clone();
+        // Beside the table where there is room, else above it. The width is measured at
+        // layout, and a frame that lands on the other side of the line re-renders.
+        let stacked = self.digest_width.get() < DIGEST_NARROW;
+        let (width, me) = (self.digest_width.clone(), cx.entity_id());
+        let measure = canvas(
+            move |bounds, _, cx| {
+                let w = f32::from(bounds.size.width);
+                if (w < DIGEST_NARROW) != stacked {
+                    cx.notify(me);
+                }
+                width.set(w);
+            },
+            |_, _, _, _| {},
+        )
+        .absolute()
+        .size_full();
         let gel = canvas(|_, _, _| (), move |bounds, _, window, cx| paint_gel(bounds, &gel_fragments, window, cx))
             .w(px(GEL_W))
             .h_full()
@@ -452,10 +478,12 @@ impl RestrictionView {
         .flex_1();
 
         div()
+            .relative()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
+            .child(measure)
             .child(
                 div()
                     .px_2()
@@ -469,17 +497,27 @@ impl RestrictionView {
             .child(
                 div()
                     .flex()
-                    .flex_row()
+                    .when(stacked, |d| d.flex_col())
+                    .when(!stacked, |d| d.flex_row())
                     .flex_1()
                     .min_h_0()
-                    .child(div().p_2().h_full().flex_none().child(gel))
+                    .child(
+                        div()
+                            .p_2()
+                            .flex_none()
+                            .when(stacked, |d| d.h(px(GEL_STACKED_H)).flex().justify_center())
+                            .when(!stacked, |d| d.h_full())
+                            .child(gel),
+                    )
                     .child(
                         div()
                             .flex()
                             .flex_col()
                             .flex_1()
                             .min_w_0()
-                            .border_l_1()
+                            .min_h_0()
+                            .when(stacked, |d| d.border_t_1())
+                            .when(!stacked, |d| d.border_l_1())
                             .border_color(theme::border())
                             .child(table_header().children(FragCol::ALL.map(|c| col(c, div()).child(c.title()))))
                             .child(rows),
@@ -650,9 +688,20 @@ fn paint_gel(bounds: Bounds<gpui::Pixels>, fragments: &[Fragment], window: &mut 
     };
 
     for &bp in enzymes::LADDER {
-        let y = y_of(bp as f32);
         let bright = enzymes::LADDER_BRIGHT.contains(&bp);
-        paint_band(window, ladder_x, y, if bright { 0.95 } else { 0.55 }, if bright { 3.0 } else { 2.0 });
+        paint_band(window, ladder_x, y_of(bp as f32), if bright { 0.95 } else { 0.55 }, if bright { 3.0 } else { 2.0 });
+    }
+    // Sizes beside the ladder, the bright reference bands first; on a short gel a size
+    // that would overlap one already written is left out rather than drawn over it.
+    const LABEL_GAP: f32 = 11.0;
+    let mut labelled: Vec<f32> = Vec::new();
+    let (bright, dim): (Vec<usize>, Vec<usize>) = enzymes::LADDER.iter().partition(|bp| enzymes::LADDER_BRIGHT.contains(bp));
+    for bp in bright.into_iter().chain(dim) {
+        let y = y_of(bp as f32);
+        if labelled.iter().any(|&o| (o - y).abs() < LABEL_GAP) {
+            continue;
+        }
+        labelled.push(y);
         let label = if bp >= 1000 { format!("{}k", bp as f32 / 1000.0) } else { bp.to_string() };
         paint_text(label.clone(), ladder_x - 6.0 - label.len() as f32 * 5.6, y - 6.0, 9.5, 12.0, text, window, cx);
     }

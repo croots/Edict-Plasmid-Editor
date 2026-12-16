@@ -39,6 +39,8 @@ pub struct TextInput {
     /// a suggestion list under it.
     bounds: Option<Bounds<Pixels>>,
     selecting: bool,
+    /// Take the height of the parent rather than the standard field height.
+    fill_height: bool,
 }
 
 impl EventEmitter<InputEvent> for TextInput {}
@@ -57,7 +59,15 @@ impl TextInput {
             painted: None,
             bounds: None,
             selecting: false,
+            fill_height: false,
         }
+    }
+
+    /// Fill the parent's height instead of the standard 26 px, for a field set into
+    /// a row of fixed height (a list row being renamed, say).
+    pub fn fill_height(mut self) -> Self {
+        self.fill_height = true;
+        self
     }
 
     pub fn text(&self) -> &str {
@@ -246,12 +256,13 @@ impl Render for TextInput {
             let x_of = |ix: usize| if empty { 0.0 } else { f32::from(line.x_for_index(ix)) };
 
             // Scroll just enough to keep the cursor in view, and no further than the text.
+            // A field not being typed in shows its text from the start.
             let hx = x_of(head);
-            let mut scroll = scroll;
-            if hx - scroll > w - 2.0 {
+            let mut scroll = if focused { scroll } else { 0.0 };
+            if focused && hx - scroll > w - 2.0 {
                 scroll = hx - w + 2.0;
             }
-            if hx < scroll {
+            if focused && hx < scroll {
                 scroll = hx;
             }
             let max = if empty { 0.0 } else { (f32::from(line.width) - w + 2.0).max(0.0) };
@@ -307,7 +318,8 @@ impl Render for TextInput {
             .on_mouse_up_out(MouseButton::Left, cx.listener(|this, _, _, _| this.selecting = false))
             .w_full()
             // 26 px at the default rem, so the box grows with a zoomed pane.
-            .h(rems(1.625))
+            .when(self.fill_height, |d| d.h_full())
+            .when(!self.fill_height, |d| d.h(rems(1.625)))
             .px_2()
             .rounded_sm()
             .border_1()

@@ -3,6 +3,7 @@
 
 use gpui::{div, prelude::*, px, FontWeight};
 
+use crate::ellipsis::OneLine;
 use crate::theme;
 
 pub trait Column: Copy {
@@ -20,7 +21,7 @@ pub fn col(c: impl Column, d: gpui::Div) -> gpui::Div {
         Some(w) => d.w(px(w)).flex_none(),
         None => d.flex_1().min_w_0(),
     };
-    d.overflow_hidden().whitespace_nowrap().text_ellipsis().when(c.numeric(), |d| d.text_right())
+    d.one_line().when(c.numeric(), |d| d.text_right())
 }
 
 /// A table row. Full width: a uniform_list otherwise sizes each row to its content

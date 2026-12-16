@@ -20,6 +20,7 @@ use gpui::{
     Point, SharedString, Subscription, Window,
 };
 
+use crate::ellipsis::ellipsized;
 use crate::editor::{editor_font, menu_panel, thousands, SeqEditor};
 use crate::model::{Edit, FeatureRecord, Format, Op};
 use crate::edna::{ChainLinking, SavePoint};
@@ -649,10 +650,10 @@ fn two_lines(title: impl IntoElement, meta: String, second: impl IntoElement) ->
                 .flex_row()
                 .gap_2()
                 .text_sm()
-                .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(title))
+                .child(div().flex_1().min_w_0().child(title))
                 .child(div().flex_shrink_0().text_xs().text_color(theme::muted_text()).child(meta)),
         )
-        .child(div().overflow_hidden().whitespace_nowrap().text_ellipsis().text_xs().text_color(theme::muted_text()).child(second))
+        .child(div().min_w_0().text_xs().text_color(theme::muted_text()).child(second))
 }
 
 impl Render for HistoryView {
@@ -683,7 +684,9 @@ impl Render for HistoryView {
             cx.processor(move |_, range: std::ops::Range<usize>, _, cx| {
                 range
                     .map(|i| {
-                        let base = div().id(("history-row", i)).h(px(ROW_H)).px_3().flex().flex_row().items_center().gap_2();
+                        // Full width: a list row is laid out on its own and would otherwise take its
+                        // content's width, running past the pane instead of shortening its text.
+                        let base = div().id(("history-row", i)).w_full().h(px(ROW_H)).px_3().flex().flex_row().items_center().gap_2();
                         let row = rows[i];
                         let el = match row {
                             Row::Group { g } => {
@@ -720,9 +723,9 @@ impl Render for HistoryView {
                                             .child(if open { "▾" } else { "▸" }),
                                     )
                                     .child(two_lines(
-                                        div().font_weight(FontWeight::SEMIBOLD).text_color(color).child(title),
+                                        div().font_weight(FontWeight::SEMIBOLD).text_color(color).child(ellipsized(title)),
                                         meta,
-                                        second,
+                                        ellipsized(second),
                                     ))
                                     .on_click(cx.listener(move |this, _, _, cx| this.open_group(&group, &sum, cx)))
                             }
@@ -749,9 +752,9 @@ impl Render for HistoryView {
                                             .child(sign),
                                     )
                                     .child(two_lines(
-                                        div().when(is_selected, |d| d.text_color(theme::accent())).child(summary(&e.op)),
+                                        div().when(is_selected, |d| d.text_color(theme::accent())).child(ellipsized(summary(&e.op))),
                                         meta,
-                                        div().when(e.op.is_sequence(), |d| d.font(editor_font())).child(detail(&e.op)),
+                                        div().when(e.op.is_sequence(), |d| d.font(editor_font())).child(ellipsized(detail(&e.op))),
                                     ))
                                     .on_click(cx.listener(move |this, _, _, cx| this.reveal(ix, cx)))
                             }

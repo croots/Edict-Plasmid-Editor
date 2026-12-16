@@ -5,6 +5,7 @@
 
 use gpui::{div, prelude::*, px, uniform_list, Context, EventEmitter, FontWeight, MouseButton, SharedString, Window};
 
+use crate::ellipsis::{ellipsized, OneLine};
 use crate::editor::editor_font;
 use crate::theme;
 
@@ -175,6 +176,7 @@ impl AboutPanel {
                             let url = c.url.clone();
                             div()
                                 .id(("crate", ix))
+                                .w_full()
                                 .flex()
                                 .flex_row()
                                 .gap_2()
@@ -186,9 +188,9 @@ impl AboutPanel {
                                         .hover(|s| s.bg(theme::hover()))
                                         .on_click(move |_, _, cx| cx.open_url(&url))
                                 })
-                                .child(div().w(px(190.0)).overflow_hidden().whitespace_nowrap().text_ellipsis().child(c.name.clone()))
+                                .child(div().w(px(190.0)).one_line().child(c.name.clone()))
                                 .child(div().w(px(70.0)).text_color(theme::muted_text()).child(c.version.clone()))
-                                .child(div().flex_1().overflow_hidden().whitespace_nowrap().text_ellipsis().child(c.license.clone()))
+                                .child(div().flex_1().min_w_0().child(ellipsized(c.license.clone())))
                         })
                         .collect()
                 }),

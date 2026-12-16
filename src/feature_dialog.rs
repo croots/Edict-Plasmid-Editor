@@ -483,10 +483,13 @@ impl Render for FeatureDialog {
         let label = |text: &'static str| {
             div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(theme::muted_text()).child(text)
         };
-        let hint = |text: &'static str| div().text_xs().text_color(theme::muted_text()).child(text);
+        // A hint takes what the row leaves and wraps in it; the link beside it keeps its width.
+        let hint = |text: &'static str| div().flex_1().min_w_0().text_xs().text_color(theme::muted_text()).child(text);
         let link = |id: SharedString, text: &'static str| {
             div()
                 .id(id)
+                .flex_none()
+                .whitespace_nowrap()
                 .text_xs()
                 .text_color(theme::accent())
                 .cursor_pointer()

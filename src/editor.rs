@@ -16,6 +16,7 @@ use gpui::{
     PromptLevel, SharedString, Subscription, TextRun, WeakEntity, Window,
 };
 
+use crate::ellipsis::ellipsized;
 use crate::enzymes::{self, Site};
 use crate::feature_dialog::{DialogEvent, FeatureDialog};
 use crate::find;
@@ -1845,10 +1846,10 @@ impl SeqEditor {
                     div()
                         .flex_1()
                         .min_w_0()
-                        .truncate()
+                        .min_w_0()
                         .text_xs()
                         .text_color(if failed { theme::error() } else { theme::muted_text() })
-                        .child(status),
+                        .child(ellipsized(status)),
                 )
                 .child(button("find-close", "×").on_click(cx.listener(|this, _, window, cx| this.close_find(window, cx))))
                 .into_any_element(),
@@ -1888,15 +1889,16 @@ impl SeqEditor {
             .border_color(theme::border())
             .text_xs()
             .text_color(theme::muted_text())
-            .children(items)
-            .child(div().flex_1())
-            .children(self.message.clone())
+            // The position and selection keep their room; a long message is shortened.
+            .children(items.into_iter().map(|i| div().flex_none().whitespace_nowrap().child(i)))
+            .child(div().flex_1().min_w_0().text_right().children(self.message.clone().map(ellipsized)))
     }
 
     fn toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let button = |id: &'static str, label: &'static str| {
             div()
                 .id(id)
+                .flex_none()
                 .px_2()
                 .rounded_sm()
                 .border_1()
@@ -1915,8 +1917,10 @@ impl SeqEditor {
             .border_b_1()
             .border_color(theme::border())
             .text_sm()
-            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(self.doc.name.clone()))
-            .child(div().text_color(theme::muted_text()).text_xs().child(format!(
+            // In a narrow pane the name and its details are shortened, not the buttons pushed off.
+            .child(div().min_w_0().font_weight(gpui::FontWeight::SEMIBOLD).child(ellipsized(self.doc.name.clone())))
+            // The details take the slack, so the buttons stay at the right edge.
+            .child(div().flex_1().min_w_0().text_color(theme::muted_text()).text_xs().min_w_0().child(ellipsized(format!(
                 "{} · {} bp · {} features · {}{}{}",
                 if self.doc.circular { "circular" } else { "linear" },
                 thousands(self.doc.len()),
@@ -1924,10 +1928,9 @@ impl SeqEditor {
                 self.doc.format.name(),
                 if self.doc.format.writable() { "" } else { " (read-only)" },
                 if self.doc.locked { " · locked" } else { "" }
-            )))
-            .child(div().flex_1())
+            ))))
             .when(self.doc.locked, |d| {
-                d.child(div().text_xs().text_color(theme::muted_text()).child("Locked · unlock in Sequence Info to edit"))
+                d.child(div().min_w_0().text_xs().text_color(theme::muted_text()).child(ellipsized("Locked · unlock in Sequence Info to edit")))
             })
             .child(button("zoom-out", "−").on_click(cx.listener(|this, _, _, cx| this.zoom(-1.0, cx))))
             .child(button("zoom-in", "+").on_click(cx.listener(|this, _, _, cx| this.zoom(1.0, cx))))

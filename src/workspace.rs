@@ -6,15 +6,17 @@ use std::path::{Path, PathBuf};
 
 use gpui::{
     actions, deferred, div, ExternalPaths, prelude::*, px, uniform_list, App, Context, Entity, FocusHandle, Hsla, KeyBinding, MouseButton,
-    PathPromptOptions, PromptLevel, ScrollStrategy, SharedString, UniformListScrollHandle, Window,
+    PathPromptOptions, PromptLevel, ScrollHandle, ScrollStrategy, SharedString, UniformListScrollHandle, Window,
 };
 
 pub(crate) mod explorer;
 
+use crate::ellipsis::ellipsized;
 use crate::about::{self, AboutPanel};
 use crate::editor::SeqEditor;
 use crate::hotkeys;
 use crate::panes::{self, PaneGroup};
+use crate::scrollbar;
 use crate::model::{self, Document};
 use crate::settings::{self, Settings};
 use crate::tasks::{self, TaskStatus};
@@ -158,6 +160,9 @@ pub struct Workspace {
     custom_errors: Vec<String>,
     theme_filter: ThemeFilter,
     theme_scroll: UniformListScrollHandle,
+    /// The tab strip's sideways scroll, and the tab last brought into view on it.
+    tab_scroll: ScrollHandle,
+    tab_scrolled_to: std::cell::Cell<Option<usize>>,
     /// A workspace-level problem (file dialog failed, settings not saved).
     notice: Option<SharedString>,
     /// Whether the Tools menu left of the tab strip is showing.
@@ -258,6 +263,8 @@ impl Workspace {
             custom_errors: Vec::new(),
             theme_filter: ThemeFilter::All,
             theme_scroll: UniformListScrollHandle::new(),
+            tab_scroll: ScrollHandle::new(),
+            tab_scrolled_to: std::cell::Cell::new(None),
             notice: None,
             tools_open: false,
             email_input,
@@ -569,6 +576,8 @@ impl Workspace {
 
     fn activate(&mut self, ix: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.active = Some(ix);
+        // Bring it into view even if it was already active, half off the strip.
+        self.tab_scrolled_to.set(None);
         if let TabContent::Editor(ed, _) = &self.tabs[ix].content {
             window.focus(ed.read(cx).focus_handle());
         }
@@ -947,23 +956,19 @@ impl Workspace {
                                 div()
                                     .text_sm()
                                     .when(unseen, |d| d.font_weight(gpui::FontWeight::SEMIBOLD))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(format!("{}: {}", t.kind, t.title)),
+                                    .min_w_0()
+                                    .child(ellipsized(format!("{}: {}", t.kind, t.title))),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(if unseen { theme::accent() } else { theme::muted_text() })
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(match (&t.status, &t.progress) {
+                                    .min_w_0()
+                                    .child(ellipsized(match (&t.status, &t.progress) {
                                         (TaskStatus::Running, Some(p)) => p.clone(),
                                         (s, _) if unseen => format!("{} · new", s.label()),
                                         (s, _) => s.label().to_string(),
-                                    }),
+                                    })),
                             ),
                     )
                     .child(
@@ -1004,7 +1009,11 @@ impl Workspace {
     }
 
     fn tab_strip(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
+        // Bring a newly active tab into view when the strip is scrolled past it.
+        if let Some(ix) = self.active.filter(|&ix| self.tab_scrolled_to.replace(Some(ix)) != Some(ix)) {
+            self.tab_scroll.scroll_to_item(ix);
+        }
+        let strip = div()
             .id("tab-strip")
             .flex()
             .flex_row()
@@ -1013,6 +1022,7 @@ impl Workspace {
             .border_b_1()
             .border_color(theme::border())
             .overflow_x_scroll()
+            .track_scroll(&self.tab_scroll)
             .children(self.tabs.iter().enumerate().map(|(ix, tab)| {
                 let active = self.active == Some(ix);
                 let dirty = match &tab.content {
@@ -1035,7 +1045,16 @@ impl Workspace {
                     .cursor_pointer()
                     .when(active, |d| d.bg(theme::editor_bg()).text_color(theme::accent()).border_t_2().border_color(theme::accent()))
                     .when(!active, |d| d.text_color(theme::muted_text()).hover(|s| s.bg(theme::hover())))
-                    .child(tab.title(cx))
+                    // A long file name is shortened rather than pushing the other tabs away;
+                    // the tooltip has it whole, with its folder.
+                    .tooltip({
+                        let full: SharedString = match &tab.content {
+                            TabContent::Tool(title, _) => title.clone(),
+                            _ => tab.path(cx).display().to_string().into(),
+                        };
+                        move |_, cx| cx.new(|_| panes::TextTooltip(full.clone())).into()
+                    })
+                    .child(div().max_w(px(240.0)).min_w_0().child(ellipsized(tab.title(cx))))
                     .child(
                         div()
                             .id(("close", ix))
@@ -1052,7 +1071,8 @@ impl Workspace {
                     )
                     .on_mouse_down(MouseButton::Middle, cx.listener(move |this, _, window, cx| this.close(ix, window, cx)))
                     .on_click(cx.listener(move |this, _, window, cx| this.activate(ix, window, cx)))
-            }))
+            }));
+        div().relative().size_full().child(strip).child(scrollbar::horizontal(&self.tab_scroll))
     }
 
     /// The button left of the tabs that drops down the list of tools.
@@ -1432,7 +1452,7 @@ impl Workspace {
                                 .items_center()
                                 .gap_2()
                                 .text_sm()
-                                .child(div().flex_1().min_w_0().overflow_hidden().whitespace_nowrap().text_ellipsis().child(p.display().to_string()))
+                                .child(div().flex_1().min_w_0().min_w_0().child(ellipsized(p.display().to_string())))
                                 .child(div().text_xs().text_color(theme::muted_text()).child(format!("{n} scheme{}", if n == 1 { "" } else { "s" })))
                                 .child(
                                     div()

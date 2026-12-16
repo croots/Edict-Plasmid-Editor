@@ -14,6 +14,7 @@ use gpui::{
     Window,
 };
 
+use crate::ellipsis::ellipsized;
 use crate::editor::{thousands, SeqEditor};
 use crate::model::{self, Feature};
 use crate::edna::ChainLinking;
@@ -357,7 +358,7 @@ impl Render for AttachDialog {
                         .cursor_pointer()
                         .hover(|s| s.bg(theme::hover()))
                         .child(div().flex_none().child(title))
-                        .child(div().flex_1().min_w_0().truncate().text_xs().text_color(theme::muted_text()).child(detail))
+                        .child(div().flex_1().min_w_0().min_w_0().text_xs().text_color(theme::muted_text()).child(ellipsized(detail)))
                         .child(div().flex_none().text_xs().text_color(theme::muted_text()).child(if open { "▴" } else { "▾" }))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.open = if this.open == Some(i) { None } else { Some(i) };
@@ -422,7 +423,7 @@ impl Render for AttachDialog {
                                             .on_click(cx.listener(move |this, _, _, cx| this.choose(i, choice, cx)))
                                     })
                                     .child(div().flex_none().child(title))
-                                    .child(div().flex_1().min_w_0().truncate().text_xs().text_color(theme::muted_text()).child(detail)),
+                                    .child(div().flex_1().min_w_0().min_w_0().text_xs().text_color(theme::muted_text()).child(ellipsized(detail))),
                             );
                         }
                         if row.candidates.is_empty() {
