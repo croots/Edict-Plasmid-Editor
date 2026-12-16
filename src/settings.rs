@@ -33,6 +33,10 @@ pub struct Settings {
     /// Per plugin (by id): its settings' last values, and `env` when the user chose
     /// the Python environment. Saved as `plugin.<id>.<key> = value` lines.
     pub plugins: BTreeMap<String, BTreeMap<String, String>>,
+    /// What agents in the Terminal may do over MCP, by tool name or `plugin:<id>`:
+    /// `deny`, `read`, `ask` or `write`. Saved as `mcp.<key> = value` lines; a tool not
+    /// listed has its default (see `mcp::permissions`).
+    pub mcp: BTreeMap<String, String>,
     /// The explorer's folder when Edict last had one open; launching without a
     /// folder argument reopens it.
     pub last_folder: Option<PathBuf>,
@@ -40,7 +44,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { theme: DEFAULT_THEME_ID.into(), custom_theme_paths: Vec::new(), author: None, email: None, blast: BTreeMap::new(), primer: BTreeMap::new(), favorite_enzymes: None, golden_gate_enzymes: None, plugins: BTreeMap::new(), last_folder: None }
+        Self { theme: DEFAULT_THEME_ID.into(), custom_theme_paths: Vec::new(), author: None, email: None, blast: BTreeMap::new(), primer: BTreeMap::new(), favorite_enzymes: None, golden_gate_enzymes: None, plugins: BTreeMap::new(), mcp: BTreeMap::new(), last_folder: None }
     }
 }
 
@@ -84,6 +88,9 @@ impl Settings {
                 k if k.starts_with("primer.") && k.len() > "primer.".len() => {
                     s.primer.insert(k["primer.".len()..].to_string(), value.to_string());
                 }
+                k if k.starts_with("mcp.") && k.len() > "mcp.".len() => {
+                    s.mcp.insert(k["mcp.".len()..].to_string(), value.to_string());
+                }
                 k if k.starts_with("plugin.") => {
                     if let Some((id, key)) = k["plugin.".len()..].split_once('.').filter(|(i, k)| !i.is_empty() && !k.is_empty()) {
                         s.plugins.entry(id.to_string()).or_default().insert(key.to_string(), value.to_string());
@@ -121,6 +128,9 @@ impl Settings {
         }
         for (k, v) in &self.primer {
             out.push_str(&format!("primer.{k} = {}\n", v.replace('\n', " ")));
+        }
+        for (k, v) in &self.mcp {
+            out.push_str(&format!("mcp.{k} = {v}\n"));
         }
         for (id, values) in &self.plugins {
             for (k, v) in values {
@@ -194,6 +204,7 @@ mod tests {
                 [("env".to_string(), "conda:esm".to_string()), ("chunk.size".to_string(), "64".to_string())].into(),
             )]
             .into(),
+            mcp: [("insert_bases".to_string(), "write".to_string()), ("plugin:esmfold2".to_string(), "read".to_string())].into(),
             last_folder: Some("/home/me/cloning work".into()),
         };
         assert_eq!(Settings::parse(&s.serialize()), s);

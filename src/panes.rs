@@ -104,6 +104,15 @@ enum Node {
 }
 
 impl Node {
+    /// The terminal a tool tab is for, if it is one.
+    fn terminal(&self) -> Option<Entity<crate::terminal::TerminalView>> {
+        match self {
+            Node::Leaf { view: PaneView::Tool(ToolPane::Terminal(t)), .. } => Some(t.clone()),
+            Node::Leaf { .. } => None,
+            Node::Split { a, b, .. } => a.terminal().or_else(|| b.terminal()),
+        }
+    }
+
     fn contains_leaf(&self, leaf: usize) -> bool {
         match self {
             Node::Leaf { id, .. } => *id == leaf,
@@ -282,6 +291,11 @@ impl PaneGroup {
             subscriptions.push(cx.observe(term, |_, _, cx| cx.notify()));
         }
         Self::with(None, PaneView::Tool(tool), subscriptions)
+    }
+
+    /// The terminal this tab is for, if it is a terminal's tab.
+    pub fn terminal(&self) -> Option<Entity<crate::terminal::TerminalView>> {
+        self.root.terminal()
     }
 
     fn with(editor: Option<Entity<SeqEditor>>, root: PaneView, subscriptions: Vec<Subscription>) -> Self {

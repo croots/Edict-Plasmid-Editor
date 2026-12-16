@@ -77,6 +77,30 @@ inside it) or its file name. If none is given, the tool uses the file in the fro
 | `edit_feature` | Change a feature's type, label, strand, segments or qualifiers. |
 | `remove_feature` | Remove a feature, keeping its bases. |
 | `set_topology` | Make a sequence circular or linear. |
+| `list_plugins` | The installed plugins: their actions, settings with defaults, and what the agent is allowed to do with each. |
+| `run_plugin` | Run a plugin action on a region (start and end, or the whole sequence) or on a feature, with settings. It runs as a task, like one you start, and the call returns its results: features found, with where they would go and which are already there, or a structure's chains and confidence. |
+
+## Permissions
+
+Settings → Agents sets what agents may do, tool by tool and plugin by plugin.
+Change-making tools and plugins have four levels:
+
+| Level | What happens |
+|---|---|
+| Deny | The agent may not use it, and is told so. |
+| Read only | The agent may try it and is told what would change, but nothing is applied. A plugin runs, and the agent sees its results, but nothing is added to the file. The results wait in the task list for you. |
+| Ask | Each change waits for you. If a terminal tab is in front, a dialog comes up over it; otherwise the request goes into the task list, marked "Waiting for you", like a queued BLAST search. For a plugin, the run's own results dialog is where you decide: Add or Attach applies it, Dismiss turns it down. |
+| Write | Applied straight away. |
+
+Reading tools are only Allow or Deny. By default reading is allowed, and changes and
+plugins are Ask. The approval dialog has an "Always allow this" link, which sets that
+tool to Write.
+
+While a change waits for you, the agent's call waits too, so the agent pauses until you
+decide. Its other calls are still answered.
+
+The levels are saved in `settings.conf` as `mcp.<tool> = deny|read|ask|write`, and for
+plugins `mcp.plugin:<id> = …`. Only levels that differ from the default are written.
 
 ## What the agent's changes look like
 

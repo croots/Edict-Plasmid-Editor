@@ -10,14 +10,21 @@
 //!
 //! Each connection is read on a thread of its own. The handshake and the tool list are
 //! answered there; a tool call is handed to the UI thread ([`Call`]), which runs it
-//! against the open documents ([`tools`]) and sends the answer back.
+//! against the open documents ([`tools`]) and sends the answer back, at once or once
+//! a plugin has run or the user has decided ([`approval`]). Each call waits on a
+//! thread of its own, so one waiting on the user holds up no other.
+//!
+//! What a call may do is the user's choice, per tool and per plugin
+//! ([`permissions`]).
 
+pub mod approval;
+pub mod permissions;
 pub mod tools;
 
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use serde_json::{json, Value};
 
@@ -33,14 +40,19 @@ change the sequence files open in it. Positions are 1-based and ranges include b
 bases 1..10 are the first ten. On a circular sequence a range whose start is past its end runs through \
 the origin. A document is named by its path (as list_documents gives it), and defaults to the file in \
 the front tab. Every change is one undo step in Edict and is recorded in the file's history under the \
-user's name and the model you give; changes are not saved to disk until the user saves.";
+user's name and the model you give; changes are not saved to disk until the user saves. The user decides \
+what you may do, per tool and per plugin: a call may be refused, may only say what it would have done \
+(read only), may wait while the user approves or declines it in Edict, or may go straight through. A call \
+that waits on the user, or on a plugin run, can take a while; that is expected.";
+
+/// Where a call's answer goes: the text for the agent, or an error to show it.
+pub type Reply = std::sync::mpsc::Sender<Result<String, String>>;
 
 /// A tool call for the UI thread to run.
 pub struct Call {
     pub tool: String,
     pub args: Value,
-    /// The answer: the text for the agent, or an error to show it.
-    pub reply: std::sync::mpsc::Sender<Result<String, String>>,
+    pub reply: Reply,
 }
 
 struct Server {
@@ -77,6 +89,11 @@ pub fn start() -> Option<async_channel::Receiver<Call>> {
         })
         .ok()?;
     Some(rx)
+}
+
+/// Whether the server is listening.
+pub fn running() -> bool {
+    SERVER.get().is_some()
 }
 
 /// Remove the socket's folder: on quitting, so no stale socket is left behind.
@@ -148,20 +165,43 @@ pub fn terminal_env(cmd: &mut portable_pty::CommandBuilder) {
 
 /// Answer one client's requests until it hangs up.
 fn serve(stream: UnixStream, calls: async_channel::Sender<Call>) {
-    let Ok(mut out) = stream.try_clone() else { return };
+    let Ok(out) = stream.try_clone() else { return };
+    let out = Arc::new(Mutex::new(out));
+    let send = |out: &Mutex<UnixStream>, reply: Value| {
+        let mut text = reply.to_string();
+        text.push('\n');
+        let mut out = out.lock().unwrap_or_else(|e| e.into_inner());
+        out.write_all(text.as_bytes()).and_then(|_| out.flush()).is_ok()
+    };
     for line in BufReader::new(stream).lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
             continue;
         }
-        let reply = match serde_json::from_str::<Value>(&line) {
-            Ok(msg) => handle(&msg, &calls),
-            Err(e) => Some(error(Value::Null, -32700, &format!("Parse error: {e}"))),
+        let msg = match serde_json::from_str::<Value>(&line) {
+            Ok(msg) => msg,
+            Err(e) => {
+                if !send(&out, error(Value::Null, -32700, &format!("Parse error: {e}"))) {
+                    break;
+                }
+                continue;
+            }
         };
-        if let Some(reply) = reply {
-            let mut text = reply.to_string();
-            text.push('\n');
-            if out.write_all(text.as_bytes()).and_then(|_| out.flush()).is_err() {
+        // A tool call may wait on a plugin or on the user: answer it on its own thread.
+        if msg.get("method").and_then(Value::as_str) == Some("tools/call") {
+            let (out, calls) = (out.clone(), calls.clone());
+            let spawned = std::thread::Builder::new().name("mcp-call".into()).spawn(move || {
+                if let Some(reply) = handle(&msg, &calls) {
+                    send(&out, reply);
+                }
+            });
+            if spawned.is_err() {
+                break;
+            }
+            continue;
+        }
+        if let Some(reply) = handle(&msg, &calls) {
+            if !send(&out, reply) {
                 break;
             }
         }

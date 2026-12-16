@@ -320,6 +320,17 @@ pub fn author() -> Option<String> {
     AUTHOR.with(|a| a.borrow().clone())
 }
 
+/// Run `f` with its edits logged under `name` instead (an agent: "Ada (Claude Opus
+/// 5.5)"), then go back to the user. `None` changes nothing.
+pub fn with_author<R>(name: Option<&str>, f: impl FnOnce() -> R) -> R {
+    let Some(name) = name else { return f() };
+    let user = author();
+    set_author(Some(name.to_string()));
+    let out = f();
+    set_author(user);
+    out
+}
+
 #[derive(Clone)]
 struct Snapshot {
     seq: Rc<Vec<u8>>,

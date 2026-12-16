@@ -785,7 +785,7 @@ impl Render for BlastView {
                     .child(self.log(cx, true))
                     .into_any_element()
             }
-            TaskStatus::Cancelled => {
+            TaskStatus::Cancelled | TaskStatus::Waiting => {
                 footer = footer.child(div().flex_1()).child(dismiss("Dismiss"));
                 div()
                     .flex()

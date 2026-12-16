@@ -126,6 +126,7 @@ enum SettingsPage {
     Hotkeys,
     Keys,
     Plugins,
+    Agents,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -232,8 +233,10 @@ impl Workspace {
                 this.shown_task = front;
                 match front.and_then(|id| m.read(cx).task(id).map(|t| t.editor.clone())) {
                     // A task came forward: show its file, and take focus off the editor behind it.
+                    // From a terminal tab (an agent's question), stay on the terminal.
                     Some(editor) => {
-                        if let Some(ix) = this.tabs.iter().position(|t| matches!(&t.content, TabContent::Editor(ed, _) if ed.downgrade() == editor)) {
+                        let ix = this.tabs.iter().position(|t| matches!(&t.content, TabContent::Editor(ed, _) if ed.downgrade() == editor));
+                        if let Some(ix) = ix.filter(|_| !this.terminal_in_front(cx)) {
                             this.active = Some(ix);
                         }
                         window.focus(&this.focus);
@@ -275,10 +278,11 @@ impl Workspace {
         if let Some(calls) = crate::mcp::start() {
             cx.spawn_in(window, async move |this, cx| {
                 while let Ok(call) = calls.recv().await {
-                    let result = this
-                        .update_in(cx, |ws, window, cx| crate::mcp::tools::call(ws, &call, window, cx))
-                        .unwrap_or_else(|_| Err("Edict is closing".into()));
-                    call.reply.send(result).ok();
+                    // The call replies itself, perhaps later (after the user decides).
+                    let reply = call.reply.clone();
+                    if this.update_in(cx, |ws, window, cx| crate::mcp::tools::call(ws, call, window, cx)).is_err() {
+                        reply.send(Err("Edict is closing".into())).ok();
+                    }
                 }
             })
             .detach();
@@ -788,10 +792,26 @@ impl Workspace {
     }
 
     fn refocus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(term) = self.front_terminal(cx) {
+            return window.focus(&gpui::Focusable::focus_handle(term.read(cx), cx));
+        }
         match self.active_editor() {
             Some(ed) => window.focus(ed.read(cx).focus_handle()),
             None => window.focus(&self.focus),
         }
+    }
+
+    /// The terminal whose tab is in front, if one is.
+    fn front_terminal(&self, cx: &App) -> Option<Entity<crate::terminal::TerminalView>> {
+        match self.active.map(|a| &self.tabs[a].content) {
+            Some(TabContent::Tool(_, panes)) => panes.read(cx).terminal(),
+            _ => None,
+        }
+    }
+
+    /// The user is at a terminal: an agent's question should come up in front of it.
+    pub(crate) fn terminal_in_front(&self, cx: &App) -> bool {
+        self.front_terminal(cx).is_some()
     }
 
     // ----- themes ------------------------------------------------------------------
@@ -845,6 +865,7 @@ impl Workspace {
         self.settings.plugins = shared.plugins;
         self.settings.primer = shared.primer;
         self.settings.golden_gate_enzymes = shared.golden_gate_enzymes;
+        self.settings.mcp = shared.mcp;
         settings::set_shared(self.settings.clone());
         if let Err(e) = self.settings.save() {
             self.set_notice(format!("Settings not saved: {e:#}"), cx);
@@ -989,7 +1010,7 @@ impl Workspace {
                 let active = t.status.active();
                 let colour = match &t.status {
                     TaskStatus::Failed(_) => theme::error(),
-                    TaskStatus::Running | TaskStatus::Queued | TaskStatus::Cancelling => theme::accent(),
+                    TaskStatus::Running | TaskStatus::Queued | TaskStatus::Cancelling | TaskStatus::Waiting => theme::accent(),
                     _ => theme::muted_text(),
                 };
                 let front = m.foreground == Some(id);
@@ -1293,6 +1314,7 @@ impl Workspace {
         let current_name = self.themes.iter().find(|t| t.id == current).map(|t| t.name.clone()).unwrap_or_default();
         let custom_count = self.themes.iter().filter(|t| matches!(t.source, ThemeSource::Custom(_))).count();
         let plugins_page = (self.settings_page == SettingsPage::Plugins).then(|| self.plugins_page(cx));
+        let agents_page = (self.settings_page == SettingsPage::Agents).then(|| self.agents_page(cx));
 
         let chip = |id: &'static str, label: String, f: ThemeFilter, selected: bool| {
             div()
@@ -1429,6 +1451,7 @@ impl Workspace {
                     .child(page_tab("page-hotkeys", "Hotkeys", SettingsPage::Hotkeys, self.settings_page))
                     .child(page_tab("page-keys", "Keys", SettingsPage::Keys, self.settings_page))
                     .child(page_tab("page-plugins", "Plugins", SettingsPage::Plugins, self.settings_page))
+                    .child(page_tab("page-agents", "Agents", SettingsPage::Agents, self.settings_page))
                     .child(div().flex_1())
                     .child(
                         div()
@@ -1445,6 +1468,7 @@ impl Workspace {
             .when(self.settings_page == SettingsPage::Hotkeys, |d| d.child(hotkeys_page()))
             .when(self.settings_page == SettingsPage::Keys, |d| d.child(self.keys_page()))
             .children(plugins_page)
+            .children(agents_page)
             .when(self.settings_page == SettingsPage::Appearance, |d| {
                 // Theme picker
                 d.child(
@@ -1739,6 +1763,119 @@ impl Workspace {
     }
 
     /// Run a plugin in `env` (a manifest choice), or in the first usable one for `None`.
+    /// Settings → Agents: what coding agents in the Terminal may do, tool by tool and
+    /// plugin by plugin.
+    fn agents_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::mcp::permissions::{self as perm, Kind, Permission};
+        let heading = |text: &'static str| div().text_xs().font_weight(gpui::FontWeight::SEMIBOLD).text_color(theme::muted_text()).child(text);
+        let small = |text: String| div().text_xs().text_color(theme::muted_text()).child(text);
+        let shared = settings::shared();
+        let mut n = 0usize;
+        let mut row = |key: String, kind: Kind, name: String, about: Option<String>, cx: &mut Context<Self>| {
+            let level = perm::get(&shared, &key, kind);
+            let mut chips = div().flex().flex_row().gap_1().flex_none();
+            for &p in kind.choices() {
+                n += 1;
+                let on = p == level;
+                let key = key.clone();
+                chips = chips.child(
+                    div()
+                        .id(("agent-perm", n))
+                        .px_2()
+                        .py(px(2.0))
+                        .rounded_md()
+                        .border_1()
+                        .text_xs()
+                        .cursor_pointer()
+                        .when(on, |d| d.border_color(theme::accent()).bg(theme::accent()).text_color(theme::editor_bg()))
+                        .when(!on, |d| d.border_color(theme::border()).hover(|s| s.bg(theme::hover())))
+                        .child(kind.label(p))
+                        .on_click(cx.listener(move |this, _, _, cx| this.set_agent_permission(&key, kind, p, cx))),
+                );
+            }
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_3()
+                .py_1()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_w_0()
+                        .child(div().text_sm().child(name))
+                        .children(about.map(|a| div().text_xs().text_color(theme::muted_text()).child(a))),
+                )
+                .child(chips)
+        };
+
+        let mut reading = div().flex().flex_col();
+        let mut editing = div().flex().flex_col();
+        for &(tool, kind, about) in perm::TOOLS {
+            let r = row(tool.to_string(), kind, about.to_string(), Some(tool.to_string()), cx);
+            match kind {
+                Kind::Read => reading = reading.child(r),
+                _ => editing = editing.child(r),
+            }
+        }
+        let plugins = cx.try_global::<crate::plugins::Registry>().map(|r| r.plugins.clone()).unwrap_or_default();
+        let mut plugin_rows = div().flex().flex_col();
+        if plugins.is_empty() {
+            plugin_rows = plugin_rows.child(small("No plugins installed.".into()));
+        }
+        for p in &plugins {
+            let actions: Vec<String> = p.manifest.actions.iter().filter(|a| !a.on_tool()).map(|a| a.label.trim_end_matches('…').to_string()).collect();
+            let about = (!actions.is_empty()).then(|| actions.join(", "));
+            plugin_rows = plugin_rows.child(row(perm::plugin_key(p.id()), Kind::Plugin, p.manifest.name.clone(), about, cx));
+        }
+        let status = if crate::mcp::running() {
+            "Claude Code and opencode started in Edict's Terminal connect to Edict on their own."
+        } else {
+            "The MCP server isn't running in this Edict, so agents can't connect."
+        };
+
+        div()
+            .id("agents-page")
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_4()
+            .h(px(470.0))
+            .overflow_y_scroll()
+            .child(small(status.into()))
+            .child(small(format!(
+                "{}: the agent may not use it. {}: it may try, and sees what would change, but nothing is applied. \
+                 {}: each change waits for you in a dialog, up front when a terminal is, or in the task list. {}: applied straight away.",
+                Permission::Deny.label(),
+                Permission::ReadOnly.label(),
+                Permission::Ask.label(),
+                Permission::Write.label(),
+            )))
+            .child(heading("READING"))
+            .child(reading)
+            .child(heading("EDITING"))
+            .child(editing)
+            .child(heading("PLUGINS"))
+            .child(plugin_rows)
+    }
+
+    fn set_agent_permission(&mut self, key: &str, kind: crate::mcp::permissions::Kind, p: crate::mcp::permissions::Permission, cx: &mut Context<Self>) {
+        let result = settings::update_shared(|s| {
+            if p == kind.default_permission() {
+                s.mcp.remove(key);
+            } else {
+                s.mcp.insert(key.to_string(), p.key().to_string());
+            }
+        });
+        self.settings.mcp = settings::shared().mcp;
+        if let Err(e) = result {
+            self.set_notice(format!("Settings not saved: {e:#}"), cx);
+        }
+        cx.notify();
+    }
+
     fn set_plugin_env(&mut self, id: &str, env: Option<String>, cx: &mut Context<Self>) {
         let result = settings::update_shared(|s| {
             let entry = s.plugins.entry(id.to_string()).or_default();

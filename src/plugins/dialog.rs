@@ -262,6 +262,9 @@ pub struct PluginView {
     /// The feature found whose row the pointer is over, to mark on the map.
     hover: Option<usize>,
     show_output: bool,
+    /// The model that started this run through Edict's MCP server, if one did: what
+    /// it adds is recorded as theirs.
+    agent_author: Option<String>,
     _subs: Vec<Subscription>,
 }
 
@@ -306,6 +309,7 @@ impl PluginView {
             added: None,
             hover: None,
             show_output: false,
+            agent_author: None,
             _subs: subs,
         }
     }
@@ -321,6 +325,30 @@ impl PluginView {
     fn run(&mut self, cx: &mut Context<Self>) {
         if self.status(cx) != TaskStatus::Draft {
             return;
+        }
+        let (values, texts) = match self.form.update(cx, |f, cx| f.values(cx)) {
+            Ok(v) => v,
+            Err(e) => {
+                self.error = Some(e);
+                return cx.notify();
+            }
+        };
+        if let Err(e) = self.run_with(values, Some(texts), cx) {
+            self.error = Some(e);
+        }
+        cx.notify();
+    }
+
+    /// Run with these settings, remembering their text as the plugin's next defaults
+    /// when `texts` is given.
+    fn run_with(
+        &mut self,
+        values: serde_json::Map<String, serde_json::Value>,
+        texts: Option<std::collections::BTreeMap<String, String>>,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
+        if self.status(cx) != TaskStatus::Draft {
+            return Err("It has already run".into());
         }
         self.error = None;
         // The feature or region, as it is now: it is locked from here until the result
@@ -338,40 +366,20 @@ impl PluginView {
         });
         let span = match span {
             Some(Ok(span)) => span,
-            None => {
-                self.error = Some("The sequence's tab has closed".into());
-                return cx.notify();
-            }
-            Some(Err(())) => {
-                self.error = Some(format!("{} has changed since this dialog opened. Close it and run the plugin again.", self.subject.name()));
-                return cx.notify();
-            }
+            None => return Err("The sequence's tab has closed".into()),
+            Some(Err(())) => return Err(format!("{} has changed since this dialog opened. Close it and run the plugin again.", self.subject.name())),
         };
         let argv = match &self.env {
             Ok((_, argv)) => argv.clone(),
-            Err(why) => {
-                self.error = Some(format!("No environment to run {} in: {}", self.plugin.manifest.name, why.join("; ")));
-                return cx.notify();
-            }
-        };
-        let (values, texts) = match self.form.update(cx, |f, cx| f.values(cx)) {
-            Ok(v) => v,
-            Err(e) => {
-                self.error = Some(e);
-                return cx.notify();
-            }
+            Err(why) => return Err(format!("No environment to run {} in: {}", self.plugin.manifest.name, why.join("; "))),
         };
         let pid = self.plugin.id().to_string();
-        if let Err(e) = settings::update_shared(|s| s.plugins.entry(pid.clone()).or_default().extend(texts)) {
-            eprintln!("couldn't save the plugin's settings: {e:#}");
-        }
-        let workdir = match Scratch::create(&pid, self.id as u64) {
-            Ok(w) => w,
-            Err(e) => {
-                self.error = Some(format!("{e:#}"));
-                return cx.notify();
+        if let Some(texts) = texts {
+            if let Err(e) = settings::update_shared(|s| s.plugins.entry(pid.clone()).or_default().extend(texts)) {
+                eprintln!("couldn't save the plugin's settings: {e:#}");
             }
-        };
+        }
+        let workdir = Scratch::create(&pid, self.id as u64).map_err(|e| format!("{e:#}"))?;
         let input = match &self.subject {
             Subject::Feature(t) => serde_json::json!({
                 "sequences": [{"id": "A", "seq": t.protein}],
@@ -416,8 +424,96 @@ impl PluginView {
             m.set_title(id, kind, title, cx);
             m.submit(id, Box::new(runner), Some(span), cx)
         });
-        self.error = r.err().map(|e| format!("{e:#}"));
         cx.notify();
+        r.map_err(|e| format!("{e:#}"))
+    }
+
+    // ----- runs an agent started -----
+
+    /// Run with the settings an agent chose, on its behalf.
+    pub fn start_for_agent(&mut self, values: serde_json::Map<String, serde_json::Value>, author: String, cx: &mut Context<Self>) -> Result<(), String> {
+        self.agent_author = Some(author);
+        self.run_with(values, None, cx)
+    }
+
+    /// What the run made, for the agent to read, in 1-based document coordinates.
+    pub fn agent_report(&mut self, cx: &mut Context<Self>) -> Option<serde_json::Value> {
+        use serde_json::json;
+        let out = self.output(cx)?;
+        let metrics: serde_json::Map<String, serde_json::Value> = out.metrics.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
+        Some(match &out.result {
+            Produced::Structure { format, chains, plddt, .. } => {
+                let mean = (!plddt.is_empty()).then(|| plddt.iter().sum::<f32>() / plddt.len() as f32);
+                json!({
+                    "kind": "structure",
+                    "for": self.subject.name(),
+                    "format": format,
+                    "chains": chains,
+                    "mean_plddt": mean.map(|m| (m * 10.0).round() / 10.0),
+                    "metrics": metrics,
+                    "source": out.source,
+                })
+            }
+            Produced::Features(found) => {
+                self.ensure_picks(cx);
+                let picks = self.picks.as_ref()?;
+                let features: Vec<serde_json::Value> = found
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| {
+                        json!({
+                            "type": p.record.kind,
+                            "label": p.record.label,
+                            "strand": p.record.strand,
+                            "segments": picks.segments[i].iter().map(|&(s, e)| json!({"start": s + 1, "end": e})).collect::<Vec<_>>(),
+                            "detail": p.detail,
+                            "would_add": picks.on[i],
+                            "already_present": picks.dup[i],
+                        })
+                    })
+                    .collect();
+                json!({
+                    "kind": "features",
+                    "in": self.subject.name(),
+                    "found": features,
+                    "metrics": metrics,
+                    "source": out.source,
+                })
+            }
+        })
+    }
+
+    /// Apply the result as the user's Add or Attach button would.
+    pub fn apply_for_agent(&mut self, cx: &mut Context<Self>) -> Result<String, String> {
+        let Some(out) = self.output(cx) else { return Err("The run has no result".into()) };
+        match &out.result {
+            Produced::Structure { .. } => self.attach(cx),
+            Produced::Features(_) => {
+                self.ensure_picks(cx);
+                if self.picks.as_ref().is_none_or(|p| !p.on.iter().any(|&o| o)) {
+                    return Ok("nothing new to add".into());
+                }
+                self.add_features(cx);
+            }
+        }
+        match (self.applied(), &self.error) {
+            (Some(done), _) => Ok(done),
+            (None, Some(e)) => Err(e.clone()),
+            (None, None) => Err("Nothing was applied".into()),
+        }
+    }
+
+    /// The agent may not apply the results: what the user adds from them is theirs.
+    pub fn hand_to_user(&mut self) {
+        self.agent_author = None;
+    }
+
+    /// What has been added to the document from this run, if anything.
+    pub fn applied(&self) -> Option<String> {
+        if let Some(sid) = &self.attached {
+            return Some(format!("attached as structure {sid} and linked to {}", self.subject.name()));
+        }
+        self.added.map(|n| format!("added {n} feature{}", if n == 1 { "" } else { "s" }))
     }
 
     /// Add the structure to the document and link the feature's chain to it.
@@ -461,7 +557,8 @@ impl PluginView {
         let name = format!("{} ({})", target.name(), self.plugin.manifest.name);
         let source = out.source.clone().unwrap_or_else(|| self.plugin.manifest.name.clone());
         let chain = chains.first().cloned().unwrap_or_else(|| "A".into());
-        let sid = editor.update(cx, |ed, cx| {
+        let author = self.agent_author.clone();
+        let sid = editor.update(cx, |ed, cx| crate::model::with_author(author.as_deref(), || {
             let id = edna::structure_id(&stem, &ed.doc.structures);
             ed.doc.add_structure(edna::Structure {
                 id: id.clone(),
@@ -477,7 +574,7 @@ impl PluginView {
             cx.emit(EditorEvent::OpenStructure(id.clone()));
             cx.notify();
             id
-        });
+        }));
         self.attached = Some(sid);
         self.error = None;
         cx.notify();
@@ -590,8 +687,9 @@ impl PluginView {
             return cx.notify();
         }
         let n = features.len();
+        let author = self.agent_author.clone();
         editor.update(cx, |ed, cx| {
-            ed.doc.edit_features(vec![], features);
+            crate::model::with_author(author.as_deref(), || ed.doc.edit_features(vec![], features));
             cx.notify();
         });
         self.added = Some(n);
@@ -1088,10 +1186,22 @@ impl Render for PluginView {
                     .child(self.terminal(true))
                     .into_any_element()
             }
-            TaskStatus::Cancelled => {
+            TaskStatus::Cancelled | TaskStatus::Waiting => {
                 footer = footer.child(div().flex_1()).child(dismiss("Dismiss"));
                 div().flex().flex_col().gap_2().child(div().text_sm().child("Cancelled.")).child(self.terminal(true)).into_any_element()
             }
+        };
+        let body: AnyElement = match &self.agent_author {
+            Some(who) => div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(div().text_xs().text_color(theme::muted_text()).child(format!(
+                    "Run by {who} through Edict's MCP server. What is added from it is recorded as theirs."
+                )))
+                .child(body)
+                .into_any_element(),
+            None => body,
         };
 
         div()

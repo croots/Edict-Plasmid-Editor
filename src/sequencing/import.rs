@@ -562,7 +562,7 @@ impl Render for ImportView {
                     .child(self.log(cx, true))
                     .into_any_element()
             }
-            TaskStatus::Cancelled => {
+            TaskStatus::Cancelled | TaskStatus::Waiting => {
                 footer = footer.child(div().flex_1()).child(dismiss("Dismiss", false));
                 div().flex().flex_col().gap_2().child(div().text_sm().child("Cancelled.")).child(self.log(cx, true)).into_any_element()
             }

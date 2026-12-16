@@ -1,23 +1,37 @@
-//! The MCP tools: reading and changing the documents open in Edict.
+//! The MCP tools: reading and changing the documents open in Edict, and running
+//! plugins on them.
 //!
 //! Positions are 1-based with both ends included, as GenBank and the app's own
 //! labels count them; the model's are 0-based and half-open, and every conversion is
-//! in this file. Changes go through the editor ([`SeqEditor::agent_edit`]) so they
-//! are undo steps, respect locks, and are logged as "User (Model)".
+//! in this file.
+//!
+//! What a call may do is the user's choice ([`permissions`]). A change is first
+//! planned ([`Change`]) against the document as it is; then it is refused, described
+//! without being made (Read only), handed to the user to approve ([`approval`]), or
+//! made. Made changes go through the editor, so they are undo steps, respect locks,
+//! and are logged as "User (Model)".
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
 
-use gpui::{Context, Entity, Window};
+use gpui::{App, AppContext as _, Context, Entity, Window};
 use serde_json::{json, Map, Value};
 
-use super::Call;
-use crate::editor::{thousands, SeqEditor};
+use super::permissions::{self, Kind, Permission};
+use super::{approval, Call};
+use crate::editor::{thousands, SeqEditor, Selection};
 use crate::model::{self, Document, Feature, FeatureRecord};
-use crate::tasks;
+use crate::plugins::dialog::{PluginView, Region, Subject, Target};
+use crate::plugins::{self, manifest::Action, Plugin};
+use crate::settings;
+use crate::tasks::{self, TaskId, TaskStatus};
 use crate::workspace::Workspace;
 
 /// The most bases one `get_sequence` call returns.
 const MAX_BASES: usize = 200_000;
+
+type Out = Result<String, String>;
 
 // ----- the list ----------------------------------------------------------------------
 
@@ -169,17 +183,68 @@ pub fn list() -> Value {
             }, "required": ["circular", "model"] },
             "annotations": write,
         },
+        {
+            "name": "list_plugins",
+            "description": "List the plugins installed in Edict: their actions (what each runs on and gives back), their settings, whether they can run, and what the user lets agents do with each.",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": read,
+        },
+        {
+            "name": "run_plugin",
+            "description": "Run a plugin action on a document, as a task in Edict's queue, and wait for it to finish. A feature action (such as structure prediction) runs on one feature; a region action (such as annotation) on a range, or the whole sequence. Returns what it found; whether that is then added to the file depends on what the user allows (see list_plugins).",
+            "inputSchema": { "type": "object", "properties": {
+                "plugin": { "type": "string", "description": "The plugin's id, from list_plugins." },
+                "action": { "type": "string", "description": "The action's id. May be left out when the plugin has one action." },
+                "document": document,
+                "feature_index": { "type": "integer", "description": "For a feature action: the feature's index, from list_features." },
+                "start": { "type": "integer", "description": "For a region action: the first base, 1-based. Leave out start and end for the whole sequence." },
+                "end": { "type": "integer", "description": "For a region action: the last base, inclusive." },
+                "settings": { "type": "object", "description": "Setting values by key, from list_plugins. Settings left out take the user's last values, or their defaults." },
+                "model": model
+            }, "required": ["plugin", "model"] },
+            "annotations": write,
+        },
     ])
 }
 
 // ----- running a call ----------------------------------------------------------------
 
-type Out = Result<String, String>;
+/// Run a tool call against the workspace, answering it now or, when it waits on a
+/// plugin or on the user, later.
+pub fn call(ws: &mut Workspace, call: Call, window: &mut Window, cx: &mut Context<Workspace>) {
+    let Call { tool, args, reply } = call;
+    let a = Args(&args);
+    let shared = settings::shared();
+    let refused = |what: &str| {
+        Err(format!(
+            "Denied: the user does not let agents {what}. They can change that in Edict's Settings → Agents."
+        ))
+    };
+    let result: Out = match tool.as_str() {
+        "run_plugin" => return run_plugin(ws, &a, reply, cx),
+        t => match permissions::kind_of(t) {
+            None => Err(format!("No tool called {t}")),
+            Some(kind) => match permissions::get(&shared, t, kind) {
+                Permission::Deny => refused(&describe_tool(t)),
+                _ if kind == Kind::Read => read(ws, t, &a, window, cx),
+                level => return edit(ws, t, &a, level, reply, cx),
+            },
+        },
+    };
+    reply.send(result).ok();
+}
 
-/// Run a tool call against the workspace.
-pub fn call(ws: &mut Workspace, call: &Call, window: &mut Window, cx: &mut Context<Workspace>) -> Out {
-    let a = Args(&call.args);
-    match call.tool.as_str() {
+fn describe_tool(tool: &str) -> String {
+    let what = permissions::TOOLS.iter().find(|t| t.0 == tool).map_or(tool, |t| t.2);
+    let mut what = what.to_string();
+    if let Some(first) = what.get(..1) {
+        what.replace_range(..1, &first.to_lowercase());
+    }
+    what
+}
+
+fn read(ws: &mut Workspace, tool: &str, a: &Args, window: &mut Window, cx: &mut Context<Workspace>) -> Out {
+    match tool {
         "list_documents" => list_documents(ws, cx),
         "open_document" => {
             let path = resolve_path(ws.root(), a.str("path")?.ok_or("path is required")?);
@@ -187,15 +252,15 @@ pub fn call(ws: &mut Workspace, call: &Call, window: &mut Window, cx: &mut Conte
             Ok(pretty(&describe(ws.root(), &ed.read(cx).doc, false)))
         }
         "get_sequence" => {
-            let ed = document(ws, &a, cx)?;
-            get_sequence(&ed.read(cx).doc, &a)
+            let ed = document(ws, a, cx)?;
+            get_sequence(&ed.read(cx).doc, a)
         }
         "list_features" => {
-            let ed = document(ws, &a, cx)?;
-            list_features(&ed.read(cx).doc, &a)
+            let ed = document(ws, a, cx)?;
+            list_features(&ed.read(cx).doc, a)
         }
         "get_selection" => {
-            let ed = document(ws, &a, cx)?;
+            let ed = document(ws, a, cx)?;
             let ed = ed.read(cx);
             let sel = ed.selection();
             let len = ed.doc.len();
@@ -205,25 +270,211 @@ pub fn call(ws: &mut Workspace, call: &Call, window: &mut Window, cx: &mut Conte
                 json!({ "selected": true, "start": sel.start + 1, "end": sel.end, "length": len, "bases": sel.bp(len) })
             }))
         }
-        "insert_bases" | "delete_bases" | "replace_bases" | "add_feature" | "edit_feature" | "remove_feature" | "set_topology" => {
-            let ed = document(ws, &a, cx)?;
-            let model = a.str("model")?.map(str::trim).filter(|m| !m.is_empty()).ok_or("model is required: the name of the model making the change")?;
-            let user = model::author().unwrap_or_else(|| "Agent".into());
-            let author = format!("{user} ({model})");
-            ed.update(cx, |ed, cx| write(ed, &call.tool, &a, &author, cx))
-        }
+        "list_plugins" => Ok(list_plugins(cx)),
         other => Err(format!("No tool called {other}")),
     }
 }
 
-fn write(ed: &mut SeqEditor, tool: &str, a: &Args, author: &str, cx: &mut Context<SeqEditor>) -> Out {
-    if ed.doc.locked {
-        return Err("The document is locked against editing; the user can unlock it in the Sequence Info pane.".into());
+/// The name a change is logged under: "User (Model)".
+fn author(a: &Args) -> Result<String, String> {
+    let model = a.str("model")?.map(str::trim).filter(|m| !m.is_empty()).ok_or("model is required: the name of the model making the change")?;
+    let user = model::author().unwrap_or_else(|| "Agent".into());
+    Ok(format!("{user} ({model})"))
+}
+
+fn edit(ws: &mut Workspace, tool: &str, a: &Args, level: Permission, reply: super::Reply, cx: &mut Context<Workspace>) {
+    let planned = (|| {
+        let ed = document(ws, a, cx)?;
+        let author = author(a)?;
+        let doc = &ed.read(cx).doc;
+        if doc.locked {
+            return Err("The document is locked against editing; the user can unlock it in the Sequence Info pane.".to_string());
+        }
+        let change = plan(doc, tool, a)?;
+        Ok((ed, author, change))
+    })();
+    let (ed, author, change) = match planned {
+        Ok(p) => p,
+        Err(e) => return drop(reply.send(Err(e))),
+    };
+    let doc_name = ed.read(cx).doc.name.clone();
+    let what = change.describe();
+    match level {
+        Permission::ReadOnly => {
+            reply.send(Ok(format!("Not applied: the user lets agents only try this, not do it (Read only). It would {what} in {doc_name}."))).ok();
+        }
+        Permission::Write => {
+            reply.send(ed.update(cx, |ed, cx| change.apply(ed, &author, cx))).ok();
+        }
+        Permission::Ask => {
+            let forward = ws.terminal_in_front(cx);
+            approval::ask(approval::Request { editor: ed.downgrade(), author, tool: tool.to_string(), doc_name, what, change, reply }, forward, cx);
+        }
+        Permission::Deny => unreachable!(),
     }
-    let len = ed.doc.len();
-    let circular = ed.doc.circular;
-    // Where to select afterwards, in 0-based half-open terms, and what to say.
-    let (select, summary): ((usize, usize), String) = match tool {
+}
+
+// ----- changes -----------------------------------------------------------------------
+
+/// A change to a document, planned against it as it was asked for, and checked
+/// again when it is made: under Ask, the user may edit in between.
+pub enum Change {
+    /// Bases to put at a 0-based gap.
+    Insert { pos: usize, bases: Vec<u8> },
+    /// `[start, end)`, through the origin when `start > end`.
+    Delete { start: usize, end: usize },
+    Replace { start: usize, end: usize, bases: Vec<u8> },
+    AddFeature(FeatureRecord),
+    EditFeature { ix: usize, before: FeatureRecord, after: FeatureRecord, cuts: (bool, bool) },
+    RemoveFeature { ix: usize, before: FeatureRecord },
+    Topology(bool),
+}
+
+impl Change {
+    /// What it does, to follow "It would" or "wants to".
+    pub fn describe(&self) -> String {
+        let span = |s: usize, e: usize| format!("{}–{}", thousands(s + 1), thousands(e));
+        let bases = |b: &[u8]| {
+            let shown = String::from_utf8_lossy(&b[..b.len().min(30)]).into_owned();
+            if b.len() > 30 { format!("{shown}…") } else { shown }
+        };
+        let feature = |r: &FeatureRecord| {
+            let at = r.extent().map(|(s, e)| format!(" at {}", span(s, e))).unwrap_or_default();
+            format!("{} “{}”{at}", r.kind, r.label)
+        };
+        match self {
+            Change::Insert { pos, bases: b } => format!("insert {} bp ({}) at {}", thousands(b.len()), bases(b), thousands(pos + 1)),
+            Change::Delete { start, end } if start <= end => format!("delete bases {} ({} bp)", span(*start, *end), thousands(end - start)),
+            Change::Delete { start, end } => format!("delete bases {} through the origin", span(*start, *end)),
+            Change::Replace { start, end, bases: b } if b.is_empty() => format!("delete bases {} ({} bp)", span(*start, *end), thousands(end - start)),
+            Change::Replace { start, end, bases: b } => {
+                format!("replace bases {} ({} bp) with {} bp ({})", span(*start, *end), thousands(end - start), thousands(b.len()), bases(b))
+            }
+            Change::AddFeature(r) => format!("add {}", feature(r)),
+            Change::EditFeature { ix, before, after, .. } => {
+                let mut what = Vec::new();
+                if before.kind != after.kind {
+                    what.push(format!("type to {}", after.kind));
+                }
+                if before.label != after.label {
+                    what.push(format!("label to “{}”", after.label));
+                }
+                if before.strand != after.strand {
+                    what.push(format!("strand to {}", after.strand));
+                }
+                if before.segments != after.segments {
+                    let at = after.extent().map(|(s, e)| span(s, e)).unwrap_or_default();
+                    what.push(format!("location to {at}"));
+                }
+                if before.qualifiers.iter().filter(|q| q.0 != "label") .ne(after.qualifiers.iter().filter(|q| q.0 != "label")) {
+                    what.push("qualifiers".into());
+                }
+                format!("change feature {ix} ({}): {}", feature(before), what.join(", "))
+            }
+            Change::RemoveFeature { ix, before } => format!("remove feature {ix} ({})", feature(before)),
+            Change::Topology(c) => format!("make the sequence {}", if *c { "circular" } else { "linear" }),
+        }
+    }
+
+    /// Make the change for `author`, checking first that it still fits the document,
+    /// and select what changed.
+    pub fn apply(self, ed: &mut SeqEditor, author: &str, cx: &mut Context<SeqEditor>) -> Out {
+        if ed.doc.locked {
+            return Err("The document is locked against editing.".into());
+        }
+        let what = self.describe();
+        let len = ed.doc.len();
+        let gone = || "The document has changed since this was asked for, so it no longer fits. Look again and retry.".to_string();
+        let select = match self {
+            Change::Insert { pos, bases } => {
+                if pos > len {
+                    return Err(gone());
+                }
+                blocked(ed.doc.insert_blocked(pos), cx)?;
+                ed.agent_edit(author, |d| d.insert(pos, &bases));
+                (pos, pos + bases.len())
+            }
+            Change::Delete { start, end } if start <= end => {
+                if end > len {
+                    return Err(gone());
+                }
+                blocked(ed.doc.delete_blocked(start, end), cx)?;
+                ed.agent_edit(author, |d| d.delete(start, end));
+                (start, start)
+            }
+            Change::Delete { start, end } => {
+                if start > len || !ed.doc.circular {
+                    return Err(gone());
+                }
+                blocked(ed.doc.delete_across_origin_blocked(start, end), cx)?;
+                ed.agent_edit(author, |d| d.delete_across_origin(start, end));
+                (0, 0)
+            }
+            Change::Replace { start, end, bases } => {
+                if end > len {
+                    return Err(gone());
+                }
+                blocked(ed.doc.delete_blocked(start, end).or_else(|| (!bases.is_empty()).then(|| ed.doc.insert_blocked(start)).flatten()), cx)?;
+                let n = bases.len();
+                if !ed.agent_edit(author, |d| d.apply_changes(vec![(start, end, bases)], Vec::new())) {
+                    return Err("Nothing changed".into());
+                }
+                (start, start + n)
+            }
+            Change::AddFeature(record) => {
+                if record.segments.iter().any(|g| g[1] > len) {
+                    return Err(gone());
+                }
+                let at = record.extent().unwrap_or((0, 0));
+                ed.agent_edit(author, |d| d.add_feature(record.to_feature()));
+                at
+            }
+            Change::EditFeature { ix, before, after, cuts } => {
+                let ix = find_feature(&ed.doc, ix, &before).ok_or_else(gone)?;
+                if after.segments.iter().any(|g| g[1] > len) {
+                    return Err(gone());
+                }
+                let at = after.extent().unwrap_or((0, 0));
+                let mut feature = after.to_feature();
+                // Keep whatever says the feature is cut short at an end.
+                feature.set_cuts(cuts);
+                ed.agent_edit(author, |d| d.replace_feature(ix, feature));
+                at
+            }
+            Change::RemoveFeature { ix, before } => {
+                let ix = find_feature(&ed.doc, ix, &before).ok_or_else(gone)?;
+                let at = before.extent().map_or(0, |e| e.0);
+                ed.agent_edit(author, |d| d.remove_feature(ix));
+                (at, at)
+            }
+            Change::Topology(to) => {
+                if ed.doc.circular == to {
+                    return Ok(format!("Already {}", if to { "circular" } else { "linear" }));
+                }
+                blocked(ed.doc.topology_blocked(to), cx)?;
+                ed.agent_edit(author, |d| d.set_circular(to));
+                (0, 0)
+            }
+        };
+        let len = ed.doc.len();
+        ed.select(select.0.min(len), select.1.min(len), false, Some(format!("{author}: {what}").into()), cx);
+        Ok(format!("Done: {what}. The sequence is now {} bp.", thousands(len)))
+    }
+}
+
+/// Feature `ix` if it is still `before`, or wherever `before` has moved to.
+fn find_feature(doc: &Document, ix: usize, before: &FeatureRecord) -> Option<usize> {
+    let same = |f: &Feature| FeatureRecord::of(f) == *before;
+    if doc.features.get(ix).is_some_and(same) {
+        return Some(ix);
+    }
+    doc.features.iter().position(same)
+}
+
+/// Check a change against the document and plan it.
+fn plan(doc: &Document, tool: &str, a: &Args) -> Result<Change, String> {
+    let len = doc.len();
+    Ok(match tool {
         "insert_bases" => {
             let pos = a.int("position")?.ok_or("position is required")?;
             if pos < 1 || pos > len + 1 {
@@ -233,103 +484,315 @@ fn write(ed: &mut SeqEditor, tool: &str, a: &Args, author: &str, cx: &mut Contex
             if bases.is_empty() {
                 return Err("bases is empty".into());
             }
-            blocked(ed.doc.insert_blocked(pos - 1), cx)?;
-            ed.agent_edit(author, |d| d.insert(pos - 1, &bases));
-            ((pos - 1, pos - 1 + bases.len()), format!("inserted {} bp at {}", thousands(bases.len()), thousands(pos)))
+            blocked_doc(doc.insert_blocked(pos - 1))?;
+            Change::Insert { pos: pos - 1, bases }
         }
         "delete_bases" => {
-            let (s, e) = range(a, len, circular)?;
-            if s <= e {
-                blocked(ed.doc.delete_blocked(s, e), cx)?;
-                ed.agent_edit(author, |d| d.delete(s, e));
-                ((s, s), format!("deleted {} bp, {}–{}", thousands(e - s), thousands(s + 1), thousands(e)))
-            } else {
-                blocked(ed.doc.delete_across_origin_blocked(s, e), cx)?;
-                ed.agent_edit(author, |d| d.delete_across_origin(s, e));
-                let n = len - s + e;
-                ((0, 0), format!("deleted {} bp through the origin, {}–{}", thousands(n), thousands(s + 1), thousands(e)))
-            }
+            let (start, end) = range(a, len, doc.circular)?;
+            blocked_doc(if start <= end { doc.delete_blocked(start, end) } else { doc.delete_across_origin_blocked(start, end) })?;
+            Change::Delete { start, end }
         }
         "replace_bases" => {
-            let (s, e) = range(a, len, false)?;
-            let new = bases(a.str("bases")?.ok_or("bases is required")?)?;
-            blocked(ed.doc.delete_blocked(s, e).or_else(|| (!new.is_empty()).then(|| ed.doc.insert_blocked(s)).flatten()), cx)?;
-            let n = new.len();
-            if !ed.agent_edit(author, |d| d.apply_changes(vec![(s, e, new)], Vec::new())) {
-                return Err("Nothing changed".into());
-            }
-            ((s, s + n), format!("replaced {}–{} ({} bp) with {} bp", thousands(s + 1), thousands(e), thousands(e - s), thousands(n)))
+            let (start, end) = range(a, len, false)?;
+            let bases = bases(a.str("bases")?.ok_or("bases is required")?)?;
+            blocked_doc(doc.delete_blocked(start, end))?;
+            Change::Replace { start, end, bases }
         }
         "add_feature" => {
             let kind = a.str("type")?.ok_or("type is required")?.trim().to_string();
-            let label = a.str("label")?.ok_or("label is required")?.to_string();
-            let strand = strand(a)?.ok_or("strand is required")?;
-            let segments = segments(a, len)?.ok_or("segments is required")?;
             if kind.is_empty() {
                 return Err("type is empty".into());
             }
-            let mut record = FeatureRecord { kind, label: label.clone(), strand, segments: segments.iter().map(|&(s, e)| [s, e]).collect(), qualifiers: Vec::new() };
-            record.qualifiers = qualifiers(a)?.unwrap_or_default();
-            set_label(&mut record.qualifiers, &label);
-            let feature = record.to_feature();
-            let ix = ed.doc.features.len();
-            ed.agent_edit(author, |d| d.add_feature(feature));
-            (extent(&segments), format!("added {} {label} (index {ix})", record.kind))
+            let label = a.str("label")?.ok_or("label is required")?.to_string();
+            let strand = strand(a)?.ok_or("strand is required")?;
+            let segments = segments(a, len)?.ok_or("segments is required")?;
+            let mut qualifiers = qualifiers(a)?.unwrap_or_default();
+            set_label(&mut qualifiers, &label);
+            Change::AddFeature(FeatureRecord { kind, label, strand, segments: segments.iter().map(|&(s, e)| [s, e]).collect(), qualifiers })
         }
         "edit_feature" => {
-            let ix = index(a, ed.doc.features.len())?;
-            let old = FeatureRecord::of(&ed.doc.features[ix]);
-            let mut new = old.clone();
+            let ix = index(a, doc.features.len())?;
+            let before = FeatureRecord::of(&doc.features[ix]);
+            let mut after = before.clone();
             if let Some(k) = a.str("type")? {
-                new.kind = k.trim().to_string();
+                after.kind = k.trim().to_string();
             }
             if let Some(s) = strand(a)? {
-                new.strand = s;
+                after.strand = s;
             }
             if let Some(segs) = segments(a, len)? {
-                new.segments = segs.iter().map(|&(s, e)| [s, e]).collect();
+                after.segments = segs.iter().map(|&(s, e)| [s, e]).collect();
             }
             if let Some(q) = qualifiers(a)? {
-                new.qualifiers = q;
+                after.qualifiers = q;
             }
             if let Some(l) = a.str("label")? {
-                new.label = l.to_string();
+                after.label = l.to_string();
             }
-            let label = new.label.clone();
-            set_label(&mut new.qualifiers, &label);
-            if new == old {
+            let label = after.label.clone();
+            set_label(&mut after.qualifiers, &label);
+            if after == before {
                 return Err("Nothing to change: the fields given are what the feature has".into());
             }
-            let segs: Vec<(usize, usize)> = new.segments.iter().map(|g| (g[0], g[1])).collect();
-            let mut feature = new.to_feature();
-            // Keep whatever says the feature is cut short at an end.
-            feature.set_cuts(ed.doc.features[ix].cuts());
-            ed.agent_edit(author, |d| d.replace_feature(ix, feature));
-            (extent(&segs), format!("edited {} {label} (index {ix})", new.kind))
+            Change::EditFeature { ix, before, after, cuts: doc.features[ix].cuts() }
         }
         "remove_feature" => {
-            let ix = index(a, ed.doc.features.len())?;
-            let f = &ed.doc.features[ix];
-            let what = format!("removed {} {} (index {ix})", f.kind, f.label);
-            let at = f.segments.first().map_or(0, |s| s.0);
-            ed.agent_edit(author, |d| d.remove_feature(ix));
-            ((at, at), what)
+            let ix = index(a, doc.features.len())?;
+            Change::RemoveFeature { ix, before: FeatureRecord::of(&doc.features[ix]) }
         }
         "set_topology" => {
             let to = a.0.get("circular").and_then(Value::as_bool).ok_or("circular is required (true or false)")?;
-            if to == circular {
-                return Ok(format!("Already {}", if to { "circular" } else { "linear" }));
+            if to == doc.circular {
+                return Err(format!("It is already {}", if to { "circular" } else { "linear" }));
             }
-            blocked(ed.doc.topology_blocked(to), cx)?;
-            ed.agent_edit(author, |d| d.set_circular(to));
-            ((0, 0), format!("made it {}", if to { "circular" } else { "linear" }))
+            blocked_doc(doc.topology_blocked(to))?;
+            Change::Topology(to)
         }
-        _ => unreachable!(),
+        other => return Err(format!("No tool called {other}")),
+    })
+}
+
+// ----- plugins -----------------------------------------------------------------------
+
+fn installed(cx: &App) -> Vec<Arc<Plugin>> {
+    cx.try_global::<plugins::Registry>().map(|r| r.plugins.clone()).unwrap_or_default()
+}
+
+fn plugin_permission(id: &str) -> Permission {
+    permissions::get(&settings::shared(), &permissions::plugin_key(id), Kind::Plugin)
+}
+
+fn list_plugins(cx: &App) -> String {
+    let out: Vec<Value> = installed(cx)
+        .iter()
+        .map(|p| {
+            let level = plugin_permission(p.id());
+            let actions: Vec<Value> = p
+                .manifest
+                .actions
+                .iter()
+                .filter(|a| !a.on_tool())
+                .map(|a| {
+                    json!({
+                        "id": a.id,
+                        "label": a.label.trim_end_matches('…'),
+                        "runs_on": a.on,
+                        "feature_types": a.kinds,
+                        "gives": a.output,
+                        "description": a.description,
+                    })
+                })
+                .collect();
+            let settings: Vec<Value> = p
+                .manifest
+                .settings
+                .iter()
+                .map(|s| {
+                    json!({
+                        "key": s.key,
+                        "label": s.label,
+                        "type": format!("{:?}", s.ty).to_lowercase(),
+                        "choices": s.choices.iter().map(|c| c.value()).collect::<Vec<_>>(),
+                        "min": s.min,
+                        "max": s.max,
+                        "default": s.default_text(),
+                        "help": s.help,
+                        "only_for_actions": s.actions,
+                    })
+                })
+                .collect();
+            json!({
+                "id": p.id(),
+                "name": p.manifest.name,
+                "description": p.manifest.description,
+                "allowed": match level {
+                    Permission::Deny => "no: the user denies agents this plugin",
+                    Permission::ReadOnly => "run only: its results come back but are not added to the file",
+                    Permission::Ask => "run, and the user decides whether to add the results",
+                    Permission::Write => "run and add the results",
+                },
+                "can_run": p.resolve_env().is_ok(),
+                "actions": actions,
+                "settings": settings,
+            })
+        })
+        .collect();
+    if out.is_empty() {
+        return "No plugins are installed.".into();
+    }
+    pretty(&Value::Array(out))
+}
+
+/// A plugin run an agent asked for, followed until there is an answer.
+struct Watch {
+    id: TaskId,
+    view: Entity<PluginView>,
+    level: Permission,
+    name: String,
+    /// The result, taken as soon as it is in: the task, which holds it, may go.
+    report: Option<String>,
+    shown: bool,
+}
+
+fn run_plugin(ws: &mut Workspace, a: &Args, reply: super::Reply, cx: &mut Context<Workspace>) {
+    match start_plugin(ws, a, cx) {
+        Err(e) => drop(reply.send(Err(e))),
+        Ok(mut watch) => {
+            cx.spawn(async move |this, cx| loop {
+                cx.background_executor().timer(Duration::from_millis(300)).await;
+                match this.update(cx, |ws, cx| poll(ws, &mut watch, cx)) {
+                    Ok(None) => continue,
+                    Ok(Some(answer)) => break drop(reply.send(answer)),
+                    Err(_) => break drop(reply.send(Err("Edict is closing".into()))),
+                }
+            })
+            .detach();
+        }
+    }
+}
+
+fn start_plugin(ws: &mut Workspace, a: &Args, cx: &mut Context<Workspace>) -> Result<Watch, String> {
+    let pid = a.str("plugin")?.ok_or("plugin is required: an id from list_plugins")?;
+    let plugin = installed(cx)
+        .into_iter()
+        .find(|p| p.id() == pid || p.manifest.name.eq_ignore_ascii_case(pid))
+        .ok_or_else(|| format!("No plugin called {pid}; list_plugins shows what is installed"))?;
+    let level = plugin_permission(plugin.id());
+    if level == Permission::Deny {
+        return Err(format!("Denied: the user does not let agents run {}. They can change that in Edict's Settings → Agents.", plugin.manifest.name));
+    }
+    let usable: Vec<&Action> = plugin.manifest.actions.iter().filter(|x| !x.on_tool()).collect();
+    let action = match a.str("action")? {
+        Some(id) => usable.iter().find(|x| x.id == id).copied().ok_or_else(|| format!("{} has no action {id}", plugin.manifest.name))?,
+        None if usable.len() == 1 => usable[0],
+        None => return Err(format!("{} has several actions; say which: {}", plugin.manifest.name, usable.iter().map(|x| x.id.as_str()).collect::<Vec<_>>().join(", "))),
+    }
+    .clone();
+    let author = author(a)?;
+    let ed = document(ws, a, cx)?;
+    let values = plugin_values(&plugin, &action, a)?;
+    let (subject, title) = {
+        let doc = &ed.read(cx).doc;
+        if doc.len() == 0 {
+            return Err("The sequence is empty".into());
+        }
+        if action.on_region() {
+            let sel = match (a.int("start")?, a.int("end")?) {
+                (None, None) => Selection::default(),
+                (Some(s), Some(e)) => {
+                    let (start, end) = check_range(s, e, doc.len(), doc.circular)?;
+                    Selection { start, end }
+                }
+                _ => return Err("Give both start and end, or neither for the whole sequence".into()),
+            };
+            let region = Region::of(doc, sel);
+            let where_ = if region.whole { doc.name.clone() } else { format!("{} bp of {}", thousands(region.bases.len()), doc.name) };
+            (Subject::Region(region), where_)
+        } else {
+            let ix = a.0.get("feature_index").and_then(Value::as_u64).ok_or("feature_index is required for this action: a feature's index from list_features")? as usize;
+            let feature = doc.features.get(ix).cloned().ok_or_else(|| format!("There is no feature {ix}"))?;
+            if !action.offered_for(&feature.kind) {
+                return Err(format!("{} runs on {} features, not {}", action.label.trim_end_matches('…'), action.kinds.join(" or "), feature.kind));
+            }
+            let protein = Target::protein(&doc.seq, &feature)?;
+            let title = feature.label.clone();
+            (Subject::Feature(Target { feature_ix: ix, feature, protein, doc_name: doc.name.clone() }), title)
+        }
     };
-    let (s, e) = select;
-    let len = ed.doc.len();
-    ed.select(s.min(len), e.min(len), false, Some(format!("{author} {summary}").into()), cx);
-    Ok(format!("Done: {summary}. The sequence is now {} bp.", thousands(len)))
+    let manager = tasks::manager(cx);
+    let title = format!("{} · {title}", action.label.trim_end_matches('…'));
+    let editor = ed.downgrade();
+    let mut made: Option<Entity<PluginView>> = None;
+    let id = manager.update(cx, |m, cx| {
+        let front = m.foreground;
+        let id = m.create(plugin.manifest.name.clone(), title, editor.clone(), |id, cx| {
+            let view = cx.new(|cx| PluginView::new(id, editor, plugin.clone(), action.clone(), subject, cx));
+            made = Some(view.clone());
+            view.into()
+        }, cx);
+        // It joins the queue without covering the screen.
+        m.foreground = front;
+        id
+    });
+    let view = made.expect("the view was made");
+    if let Err(e) = view.update(cx, |v, cx| v.start_for_agent(values, author, cx)) {
+        manager.update(cx, |m, cx| m.dismiss(id, cx));
+        return Err(e);
+    }
+    Ok(Watch { id, view, level, name: plugin.manifest.name.clone(), report: None, shown: false })
+}
+
+/// The values for the plugin's settings: the agent's, else the user's last ones,
+/// else the defaults.
+fn plugin_values(plugin: &Plugin, action: &Action, a: &Args) -> Result<Map<String, Value>, String> {
+    let given = match a.0.get("settings") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(m)) => m.clone(),
+        Some(_) => return Err("settings must be an object of key: value".into()),
+    };
+    let applicable: Vec<_> = plugin.manifest.settings.iter().filter(|s| s.applies_to(&action.id)).collect();
+    if let Some(k) = given.keys().find(|k| !applicable.iter().any(|s| &s.key == *k)) {
+        let keys: Vec<&str> = applicable.iter().map(|s| s.key.as_str()).collect();
+        return Err(format!("{} has no setting {k} for this action; it has: {}", plugin.manifest.name, keys.join(", ")));
+    }
+    let saved = plugin.saved();
+    let mut out = Map::new();
+    for s in applicable {
+        let text = match given.get(&s.key) {
+            Some(Value::String(t)) => t.clone(),
+            Some(Value::Null) | None => saved.get(&s.key).filter(|v| s.value(v).is_ok()).cloned().unwrap_or_else(|| s.default_text()),
+            Some(v) => v.to_string(),
+        };
+        out.insert(s.key.clone(), s.value(&text).map_err(|e| format!("{}: {e}", s.key))?);
+    }
+    Ok(out)
+}
+
+/// Where a plugin run has got to: `Some` once there is an answer for the agent.
+fn poll(ws: &mut Workspace, w: &mut Watch, cx: &mut Context<Workspace>) -> Option<Out> {
+    let manager = tasks::manager(cx);
+    let status = manager.read(cx).task(w.id).map(|t| t.status.clone());
+    match status {
+        None => Some(match (&w.report, w.view.read(cx).applied()) {
+            (Some(r), Some(done)) => Ok(format!("{r}\n\nThe user approved it: {done}.")),
+            (Some(r), None) => Ok(format!("{r}\n\nThe user closed the results without adding them to the file.")),
+            (None, _) => Err(format!("The user stopped the {} run in Edict.", w.name)),
+        }),
+        Some(TaskStatus::Failed(e)) => Some(Err(format!("{} failed: {e}", w.name))),
+        Some(TaskStatus::Cancelled) => Some(Err(format!("The {} run was cancelled in Edict.", w.name))),
+        Some(TaskStatus::Done) => {
+            if w.report.is_none() {
+                w.report = Some(w.view.update(cx, |v, cx| v.agent_report(cx)).map(|r| pretty(&r)).unwrap_or_default());
+            }
+            let report = w.report.clone().unwrap_or_default();
+            match w.level {
+                Permission::ReadOnly => {
+                    // From here the results are the user's to add, as theirs.
+                    w.view.update(cx, |v, _| v.hand_to_user());
+                    Some(Ok(format!(
+                        "{report}\n\nNot added to the file: the user lets agents run this plugin but not apply its results (Read only). The results wait in Edict's task list for the user."
+                    )))
+                }
+                Permission::Write => Some(w.view.update(cx, |v, cx| v.apply_for_agent(cx)).map(|done| format!("{report}\n\nApplied: {done}."))),
+                Permission::Ask => {
+                    if let Some(done) = w.view.read(cx).applied() {
+                        return Some(Ok(format!("{report}\n\nThe user approved it: {done}.")));
+                    }
+                    if !w.shown {
+                        w.shown = true;
+                        // Up front if the user is at the terminal; otherwise it waits,
+                        // marked new, in the task list.
+                        if ws.terminal_in_front(cx) {
+                            manager.update(cx, |m, cx| m.bring_forward(w.id, cx));
+                        }
+                    }
+                    None
+                }
+                Permission::Deny => Some(Err("Denied".into())),
+            }
+        }
+        Some(_) => None,
+    }
 }
 
 // ----- reading -----------------------------------------------------------------------
@@ -376,6 +839,25 @@ fn get_sequence(doc: &Document, a: &Args) -> Out {
     })))
 }
 
+/// A feature as the tools show it: 1-based inclusive segments, qualifiers by name.
+pub fn feature_json(ix: Option<usize>, r: &FeatureRecord) -> Value {
+    let mut q = Map::new();
+    for (k, v) in r.qualifiers.iter().filter(|(k, _)| k != "label" && k != "translation") {
+        q.insert(k.clone(), v.clone().map_or(Value::Null, Value::String));
+    }
+    let mut v = json!({
+        "type": r.kind,
+        "label": r.label,
+        "strand": r.strand,
+        "segments": r.segments.iter().map(|g| [g[0] + 1, g[1]]).collect::<Vec<_>>(),
+        "qualifiers": q,
+    });
+    if let Some(ix) = ix {
+        v["index"] = json!(ix);
+    }
+    v
+}
+
 fn list_features(doc: &Document, a: &Args) -> Out {
     let len = doc.len();
     let window = match (a.int("start")?, a.int("end")?) {
@@ -393,19 +875,7 @@ fn list_features(doc: &Document, a: &Args) -> Out {
         .enumerate()
         .filter(|(_, f)| overlaps(f))
         .map(|(ix, f)| {
-            let r = FeatureRecord::of(f);
-            let mut q = Map::new();
-            for (k, v) in r.qualifiers.iter().filter(|(k, _)| k != "label" && k != "translation") {
-                q.insert(k.clone(), v.clone().map_or(Value::Null, Value::String));
-            }
-            let mut v = json!({
-                "index": ix,
-                "type": f.kind,
-                "label": f.label,
-                "strand": f.strand,
-                "segments": f.segments.iter().map(|&(s, e)| [s + 1, e]).collect::<Vec<_>>(),
-                "qualifiers": q,
-            });
+            let mut v = feature_json(Some(ix), &FeatureRecord::of(f));
             let (left, right) = f.cuts();
             if left || right {
                 v["partial"] = json!({ "start": left, "end": right });
@@ -441,7 +911,7 @@ impl Args<'_> {
 }
 
 /// The editor of the document named by `document`, or of the front tab.
-fn document(ws: &Workspace, a: &Args, cx: &Context<Workspace>) -> Result<Entity<SeqEditor>, String> {
+fn document(ws: &Workspace, a: &Args, cx: &App) -> Result<Entity<SeqEditor>, String> {
     let docs = ws.agent_documents();
     let Some(name) = a.str("document")? else {
         if let Some((ed, _)) = docs.iter().find(|(_, front)| *front) {
@@ -539,14 +1009,15 @@ fn segments(a: &Args, len: usize) -> Result<Option<Vec<(usize, usize)>>, String>
 fn qualifiers(a: &Args) -> Result<Option<Vec<(String, Option<String>)>>, String> {
     let Some(v) = a.0.get("qualifiers").filter(|v| !v.is_null()) else { return Ok(None) };
     let map = v.as_object().ok_or("qualifiers must be an object of name: value")?;
-    map.iter()
-        .map(|(k, v)| match v {
-            Value::Null => Ok((k.clone(), None)),
-            Value::String(s) => Ok((k.clone(), Some(s.clone()))),
-            other => Ok((k.clone(), Some(other.to_string()))),
-        })
-        .collect::<Result<Vec<_>, String>>()
-        .map(Some)
+    Ok(Some(
+        map.iter()
+            .map(|(k, v)| match v {
+                Value::Null => (k.clone(), None),
+                Value::String(s) => (k.clone(), Some(s.clone())),
+                other => (k.clone(), Some(other.to_string())),
+            })
+            .collect(),
+    ))
 }
 
 /// Make the `/label` qualifier say `label`: the first one, or a new one in front.
@@ -566,16 +1037,18 @@ fn index(a: &Args, count: usize) -> Result<usize, String> {
 }
 
 /// Refuse a change a running task's lock covers, naming the task.
-fn blocked(lock: Option<u64>, cx: &Context<SeqEditor>) -> Result<(), String> {
+fn blocked(lock: Option<u64>, cx: &App) -> Result<(), String> {
     let Some(id) = lock else { return Ok(()) };
     let what = tasks::manager(cx).read(cx).task(id).map_or_else(|| "a running task".to_string(), |t| format!("{}: {}", t.kind, t.title));
     Err(format!("Those bases are locked by {what} until it finishes"))
 }
 
-fn extent(segments: &[(usize, usize)]) -> (usize, usize) {
-    let s = segments.iter().map(|g| g.0).min().unwrap_or(0);
-    let e = segments.iter().map(|g| g.1).max().unwrap_or(0);
-    (s, e)
+/// The same, where the task can't be named.
+fn blocked_doc(lock: Option<u64>) -> Result<(), String> {
+    match lock {
+        Some(_) => Err("Those bases are locked by a running task until it finishes".into()),
+        None => Ok(()),
+    }
 }
 
 fn pretty(v: &Value) -> String {
@@ -614,5 +1087,19 @@ mod tests {
         set_label(&mut q, "other");
         assert_eq!(q.len(), 2);
         assert_eq!(q[0].1.as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn changes_are_planned_and_described_in_one_based_terms() {
+        let doc = Document::from_parts(Path::new("/tmp/x.gb"), b"ACGTACGTAC", Vec::new(), false);
+        let plan_of = |tool: &str, v: Value| plan(&doc, tool, &Args(&v));
+        let c = plan_of("insert_bases", json!({ "position": 11, "bases": "gg" })).unwrap();
+        assert_eq!(c.describe(), "insert 2 bp (gg) at 11");
+        let c = plan_of("delete_bases", json!({ "start": 2, "end": 4 })).unwrap();
+        assert_eq!(c.describe(), "delete bases 2–4 (3 bp)");
+        assert!(plan_of("delete_bases", json!({ "start": 8, "end": 2 })).is_err(), "linear: no range through the origin");
+        let c = plan_of("add_feature", json!({ "type": "misc_feature", "label": "x", "strand": 1, "segments": [[1, 4]] })).unwrap();
+        assert_eq!(c.describe(), "add misc_feature “x” at 1–4");
+        assert!(plan_of("set_topology", json!({ "circular": false })).is_err(), "already linear");
     }
 }

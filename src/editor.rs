@@ -461,10 +461,7 @@ impl SeqEditor {
     /// `author` rather than the user alone. The caller checks locks first, and
     /// selects what changed.
     pub fn agent_edit<R>(&mut self, author: &str, f: impl FnOnce(&mut Document) -> R) -> R {
-        let user = model::author();
-        model::set_author(Some(author.to_string()));
-        let out = f(&mut self.doc);
-        model::set_author(user);
+        let out = model::with_author(Some(author), || f(&mut self.doc));
         if !self.doc.circular {
             self.wraps = false;
         }
