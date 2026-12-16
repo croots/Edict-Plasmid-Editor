@@ -7,47 +7,54 @@ edit them, and the same agent started in any other terminal cannot.
 
 This is a prototype. Claude Code and opencode are the two agents it has been set up for.
 
+## Setting it up
+
+Nothing to set up. In Edict's Terminal, `claude` and `opencode` start with Edict's
+server already added. Neither config changes, and the same commands in another
+terminal behave as they always do.
+
 ## How it works
 
 - When Edict starts, it listens on a Unix socket in a folder only you can open:
   `$XDG_RUNTIME_DIR/edict/<pid>/mcp.sock`.
-- Shells started in the Terminal tool get two changes to their environment.
-  `EDICT_MCP_SOCKET` names the socket, and a folder holding an `edict` link to the
-  running app goes first on `PATH`, so `edict` works even when it isn't installed.
+- Shells started in the Terminal tool get two changes to their environment:
+  - `EDICT_MCP_SOCKET` names the socket.
+  - A folder holding links to the running app, named `edict`, `claude` and
+    `opencode`, goes first on `PATH`.
 - An agent starts MCP servers as commands that talk over stdin and stdout. Here that
   command is `edict mcp`, which only relays messages between the agent and the socket.
   Run anywhere else, `EDICT_MCP_SOCKET` is missing, so it says so and exits.
-- Plugins don't get the variable.
+- Run as `claude` or `opencode`, the app finds the real program further along `PATH`
+  and replaces itself with it, adding the server on the way:
+  - **Claude Code** gets `--mcp-config` with the server in it, added after your own
+    arguments. A first argument that is a single word, like `mcp` or `update`, is
+    taken for a subcommand and left alone. So `claude refactor` gets no server,
+    though `claude "refactor this"` does.
+  - **opencode** gets the server in `OPENCODE_CONFIG_CONTENT`, merged into any
+    value you already set there. It also gets `--standalone` for the commands that
+    start a session (no subcommand, a folder, or `run`). Without it, opencode talks
+    to its shared background service, which may have been started outside Edict and
+    so can't reach the socket. The background service would also give Edict's tools
+    to sessions elsewhere. Other subcommands are left alone.
+- Plugins don't get the socket variable.
+- A shell alias or function that calls the agent by its full path skips the link, and
+  so the server.
 
-Because of that, the agent's config can name the server for every project. It only
-connects inside Edict. Elsewhere the agent lists it as a server that failed to start.
+## Setting it up by hand
 
-## Setting up Claude Code
+You only need this if the links don't suit you. Because `edict mcp` only connects
+inside Edict, a config naming it can be user-wide: other terminals list it as a
+server that failed to start.
 
-For every project:
+- Claude Code: `claude mcp add --scope user edict -- edict mcp`
+- opencode, in `~/.config/opencode/opencode.json`. Start it with `--standalone`,
+  for the reason above.
 
-```sh
-claude mcp add --scope user edict -- edict mcp
-```
+  ```json
+  { "mcp": { "servers": { "edict": { "type": "local", "command": ["edict", "mcp"] } } } }
+  ```
 
-Or for one project, in a `.mcp.json` at its root (Claude Code asks before it uses it):
-
-```json
-{ "mcpServers": { "edict": { "command": "edict", "args": ["mcp"] } } }
-```
-
-## Setting up opencode
-
-In `~/.config/opencode/opencode.json`, or an `opencode.json` in the project:
-
-```json
-{
-  "$schema": "https://opencode.ai/config.json",
-  "mcp": {
-    "edict": { "type": "local", "command": ["edict", "mcp"], "enabled": true }
-  }
-}
-```
+Checked with opencode 2.3, end to end, and Claude Code 2.1, whose argument handling was checked but not a full session.
 
 ## Tools
 

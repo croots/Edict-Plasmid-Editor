@@ -107,7 +107,12 @@ fn listen() -> anyhow::Result<(PathBuf, UnixListener)> {
     let bin = dir.join("bin");
     std::fs::create_dir(&bin)?;
     if let Ok(exe) = std::env::current_exe() {
-        let _ = std::os::unix::fs::symlink(exe, bin.join("edict"));
+        let _ = std::os::unix::fs::symlink(&exe, bin.join("edict"));
+        // Run under an agent's name, the app hands over to the real agent with the
+        // server added ([`agent_shim`]).
+        for agent in AGENTS {
+            let _ = std::os::unix::fs::symlink(&exe, bin.join(agent));
+        }
     }
     let listener = UnixListener::bind(dir.join("mcp.sock"))?;
     Ok((dir, listener))
@@ -241,9 +246,162 @@ pub fn bridge() -> i32 {
     0
 }
 
+// ----- agents in Edict's terminal --------------------------------------------------
+
+/// The agents whose commands the terminal's PATH folder stands in for.
+pub const AGENTS: &[&str] = &["claude", "opencode"];
+
+/// Run under an agent's name (a link in the terminal's PATH folder): start the real
+/// agent with Edict's server added, so it is there in Edict's terminal with nothing
+/// to configure. Claude Code takes it as `--mcp-config`; opencode as
+/// `OPENCODE_CONFIG_CONTENT`, with a private server (`--standalone`) so that the
+/// server starting `edict mcp` is one started here. Only replaces this process;
+/// returns an exit code only when that fails.
+pub fn agent_shim(name: &str) -> i32 {
+    use std::os::unix::process::CommandExt;
+    let Some(real) = find_program(name) else {
+        eprintln!("{name}: not installed (Edict found no other {name} on PATH)");
+        return 127;
+    };
+    let mut args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let mut cmd = std::process::Command::new(&real);
+    if std::env::var_os(SOCKET_ENV).is_some() {
+        match name {
+            "claude" => {
+                if let Some(config) = claude_config() {
+                    add_mcp_config(&mut args, config);
+                }
+            }
+            "opencode" => {
+                let existing = std::env::var("OPENCODE_CONFIG_CONTENT").ok();
+                if let Some(config) = opencode_config(existing.as_deref()) {
+                    cmd.env("OPENCODE_CONFIG_CONTENT", config);
+                    add_standalone(&mut args);
+                }
+            }
+            _ => {}
+        }
+    }
+    let err = cmd.args(&args).exec();
+    eprintln!("{name}: could not start {}: {err}", real.display());
+    126
+}
+
+/// opencode's config with Edict's server added: to `existing` (the user's own
+/// `OPENCODE_CONFIG_CONTENT`), or alone. `None` leaves an existing one this can't
+/// read as JSON alone.
+fn opencode_config(existing: Option<&str>) -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let mut config = match existing.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(text) => serde_json::from_str::<Value>(text).ok().filter(Value::is_object)?,
+        None => json!({}),
+    };
+    let server = json!({ "type": "local", "command": [exe, "mcp"] });
+    let mcp = config.as_object_mut()?.entry("mcp").or_insert_with(|| json!({}));
+    if !mcp.is_object() {
+        *mcp = json!({});
+    }
+    let servers = mcp.as_object_mut()?.entry("servers").or_insert_with(|| json!({}));
+    if !servers.is_object() {
+        *servers = json!({});
+    }
+    servers.as_object_mut()?.insert("edict".into(), server);
+    Some(config.to_string())
+}
+
+/// Have opencode run its own server rather than the shared background one, for the
+/// commands that start a session: the interface (no subcommand, or a folder) and
+/// `run`. Its other subcommands are left alone, as is a server chosen already.
+fn add_standalone(args: &mut Vec<std::ffi::OsString>) {
+    if args.iter().any(|a| a == "--standalone" || a == "--server" || a.to_str().is_some_and(|a| a.starts_with("--server="))) {
+        return;
+    }
+    match args.first().and_then(|a| a.to_str()) {
+        Some("run") => args.insert(1, "--standalone".into()),
+        None => args.push("--standalone".into()),
+        Some(a) if a.starts_with('-') || Path::new(a).is_dir() => args.push("--standalone".into()),
+        Some(_) => {}
+    }
+}
+
+/// The `--mcp-config` naming this app's `edict mcp`, by its full path so the agent's
+/// own PATH doesn't matter.
+fn claude_config() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    Some(json!({ "mcpServers": { "edict": { "command": exe, "args": ["mcp"] } } }).to_string())
+}
+
+/// Add `--mcp-config <config>` to Claude Code's arguments, unless they start with a
+/// subcommand (`claude mcp list`, `claude update`, ...), which take no such flag. A
+/// subcommand is a single bare word; a prompt given on the command line has spaces.
+/// The flag takes several values, so it goes last (before a `--`), where nothing
+/// after it can be taken for one of them.
+fn add_mcp_config(args: &mut Vec<std::ffi::OsString>, config: String) {
+    let subcommand = args.first().and_then(|a| a.to_str()).is_some_and(|a| !a.starts_with('-') && !a.contains(char::is_whitespace));
+    if subcommand {
+        return;
+    }
+    let at = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    args.splice(at..at, ["--mcp-config".into(), config.into()]);
+}
+
+/// The first `name` on PATH that is not this executable (the link to it that put
+/// this process there).
+fn find_program(name: &str) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    let me = std::env::current_exe().ok().and_then(|p| p.canonicalize().ok());
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|dir| dir.join(name))
+        .filter(|p| p.metadata().is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
+        .find(|p| p.canonicalize().ok() != me)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claude_gets_the_server_except_for_a_subcommand() {
+        let run = |args: &[&str]| {
+            let mut v: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+            add_mcp_config(&mut v, "CFG".into());
+            v.into_iter().map(|a| a.into_string().unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(run(&[]), ["--mcp-config", "CFG"]);
+        assert_eq!(run(&["-p", "fix it"]), ["-p", "fix it", "--mcp-config", "CFG"]);
+        assert_eq!(run(&["fix the primer"]), ["fix the primer", "--mcp-config", "CFG"]);
+        assert_eq!(run(&["-c", "--", "x"]), ["-c", "--mcp-config", "CFG", "--", "x"]);
+        assert_eq!(run(&["mcp", "list"]), ["mcp", "list"]);
+        assert_eq!(run(&["update"]), ["update"]);
+    }
+
+    #[test]
+    fn opencode_gets_a_private_server_for_sessions_only() {
+        let run = |args: &[&str]| {
+            let mut v: Vec<std::ffi::OsString> = args.iter().map(Into::into).collect();
+            add_standalone(&mut v);
+            v.into_iter().map(|a| a.into_string().unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(run(&[]), ["--standalone"]);
+        assert_eq!(run(&["-c"]), ["-c", "--standalone"]);
+        assert_eq!(run(&["."]), [".", "--standalone"]);
+        assert_eq!(run(&["run", "fix it"]), ["run", "--standalone", "fix it"]);
+        assert_eq!(run(&["mcp", "list"]), ["mcp", "list"]);
+        assert_eq!(run(&["--server", "http://x"]), ["--server", "http://x"]);
+        assert_eq!(run(&["--standalone"]), ["--standalone"]);
+    }
+
+    #[test]
+    fn opencode_config_keeps_the_users_own() {
+        let added = |c: Option<&str>| opencode_config(c).map(|s| serde_json::from_str::<Value>(&s).unwrap());
+        let alone = added(None).unwrap();
+        assert_eq!(alone["mcp"]["servers"]["edict"]["command"][1], "mcp");
+        let theirs = added(Some(r#"{"model":"x","mcp":{"servers":{"other":{"type":"local"}}}}"#)).unwrap();
+        assert_eq!(theirs["model"], "x");
+        assert!(theirs["mcp"]["servers"]["other"].is_object());
+        assert!(theirs["mcp"]["servers"]["edict"].is_object());
+        assert!(added(Some("// a comment\n{}")).is_none());
+    }
 
     #[test]
     fn handshake_echoes_a_known_protocol_and_lists_tools() {

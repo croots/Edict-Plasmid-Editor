@@ -53,6 +53,13 @@ use gpui::{px, size, App, AppContext, Application, Bounds, TitlebarOptions, Wind
 use workspace::Workspace;
 
 fn main() {
+    // Started through an agent's link in the Terminal's PATH folder (`claude`,
+    // `opencode`): hand over to the agent, with the MCP server added. First, so
+    // `claude mcp ...` reaches the agent.
+    let argv0 = std::env::args_os().next().map(PathBuf::from);
+    if let Some(agent) = argv0.as_deref().and_then(|p| p.file_name()).and_then(|n| n.to_str()).filter(|n| mcp::AGENTS.contains(n)) {
+        std::process::exit(mcp::agent_shim(agent));
+    }
     // `edict mcp`: the MCP server's stdio end, for agents in Edict's terminal.
     if std::env::args().nth(1).as_deref() == Some("mcp") {
         std::process::exit(mcp::bridge());

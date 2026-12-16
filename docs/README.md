@@ -11,7 +11,7 @@
   this repository, its environments, the nix build, and license notes.
 - [TerminatorNet](terminatornet.md): installing and using the terminator-finding
   plugin kept in this repository, how it runs TerminatorNet, and the nix build.
-- [Coding agents in the Terminal](mcp.md): the MCP server agents started in the Terminal tool use to read and edit open files, and how to set up Claude Code and opencode.
+- [Coding agents in the Terminal](mcp.md): the MCP server that Claude Code and opencode, started in the Terminal tool, use to read and edit open files.
 - [The `.edna` format](edna-format.md): Edict's native file format.
 
 The [README](../README.md) at the root has the overview and how to build and run the app.
