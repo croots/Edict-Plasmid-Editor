@@ -346,12 +346,21 @@ impl Workspace {
     /// Open a tool in a tab of its own, or focus the one already open.
     fn open_tool(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.tools_open = false;
-        let path = PathBuf::from(format!("tool:{id}"));
-        if let Some(ix) = self.tabs.iter().position(|t| matches!(&t.content, TabContent::Tool(..)) && t.path == path) {
-            self.activate(ix, window, cx);
-            return;
+        let mut path = PathBuf::from(format!("tool:{id}"));
+        if tools::single_instance(id) {
+            if let Some(ix) = self.tabs.iter().position(|t| matches!(&t.content, TabContent::Tool(..)) && t.path == path) {
+                self.activate(ix, window, cx);
+                return;
+            }
+        } else {
+            // Each instance needs a tab path of its own.
+            let mut n = 1;
+            while self.tabs.iter().any(|t| t.path == path) {
+                n += 1;
+                path = PathBuf::from(format!("tool:{id}:{n}"));
+            }
         }
-        let Some(tool) = tools::open(id, cx) else {
+        let Some(tool) = tools::open(id, &self.root, cx) else {
             self.notice = Some(format!("No tool called {id}").into());
             cx.notify();
             return;

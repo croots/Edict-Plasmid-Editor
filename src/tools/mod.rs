@@ -1,4 +1,4 @@
-//! Tool views: tabs that are not a single DNA file.
+//! Tool views: tabs that are not a single DNA file (a cloning reaction, a terminal).
 //!
 //! A cloning reaction takes several sequences and gives several more, so it has no
 //! one document to hang off. A tool therefore opens as its own tab, with its own pane
@@ -7,11 +7,13 @@
 
 pub mod golden_gate;
 
+use std::path::Path;
 use std::sync::Arc;
 
 use gpui::{AnyElement, App, AppContext as _, Entity, IntoElement, SharedString};
 
 use crate::plugins::{self, Plugin};
+use crate::terminal::TerminalView;
 
 /// Where a tool comes from.
 #[derive(Clone, Debug, PartialEq)]
@@ -46,6 +48,11 @@ pub fn available(cx: &App) -> Vec<ToolEntry> {
         title: "Golden Gate Assembly".into(),
         description: "Digest parts with type IIS enzymes and ligate the sticky ends".into(),
         source: ToolSource::BuiltIn,
+    }, ToolEntry {
+        id: "terminal".into(),
+        title: "Terminal".into(),
+        description: "A shell in the workspace folder".into(),
+        source: ToolSource::BuiltIn,
     }];
     for (plugin, action) in tool_actions(cx) {
         out.push(ToolEntry {
@@ -70,12 +77,18 @@ fn tool_actions(cx: &App) -> Vec<(Arc<Plugin>, plugins::manifest::Action)> {
 #[derive(Clone)]
 pub enum ToolPane {
     GoldenGate(Entity<golden_gate::GoldenGateView>),
+    Terminal(Entity<TerminalView>),
 }
 
 impl ToolPane {
-    pub fn title(&self) -> SharedString {
+    /// The pane header's title; a terminal's follows the shell's.
+    pub fn title(&self, cx: &App) -> SharedString {
         match self {
             ToolPane::GoldenGate(_) => "GOLDEN GATE".into(),
+            ToolPane::Terminal(t) => match t.read(cx).title() {
+                "" => "TERMINAL".into(),
+                title => format!("TERMINAL · {title}").into(),
+            },
         }
     }
 
@@ -83,20 +96,36 @@ impl ToolPane {
     pub fn tab_title(&self) -> SharedString {
         match self {
             ToolPane::GoldenGate(_) => "Golden Gate".into(),
+            ToolPane::Terminal(_) => "Terminal".into(),
         }
     }
 
     pub fn element(&self) -> AnyElement {
         match self {
             ToolPane::GoldenGate(v) => v.clone().into_any_element(),
+            ToolPane::Terminal(t) => t.clone().into_any_element(),
         }
     }
 }
 
+/// Whether opening the tool again focuses the tab already open rather than adding
+/// another. Terminals are independent shells, so each open gets a new one.
+pub fn single_instance(id: &str) -> bool {
+    id != "terminal"
+}
+
 /// Open a tool by id, or `None` if there is no such tool (or it cannot run yet).
-pub fn open(id: &str, cx: &mut App) -> Option<ToolPane> {
+/// `cwd` is the workspace folder, where a terminal's shell starts.
+pub fn open(id: &str, cwd: &Path, cx: &mut App) -> Option<ToolPane> {
     match id {
         "golden-gate" => Some(ToolPane::GoldenGate(cx.new(golden_gate::GoldenGateView::new))),
+        "terminal" => {
+            let cwd = Some(cwd.to_path_buf())
+                .filter(|p| p.is_dir())
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_default();
+            Some(ToolPane::Terminal(cx.new(|cx| TerminalView::new(cwd, cx))))
+        }
         _ => None,
     }
 }

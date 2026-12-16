@@ -353,7 +353,7 @@ it, with the progress shown in the terminal.
    | `EDICT_API` | `1` |
    | `PYTHONPATH` | `.edict/` first, then any `PYTHONPATH` the app had, so `import edict` works |
    | `PYTHONUNBUFFERED` | `1`, so output appears as it is printed |
-   | `TERM`, `COLORTERM` | the terminal's, the same as Edict's terminal pane |
+   | `TERM`, `COLORTERM` | the terminal's, the same as Edict's Terminal tool |
 
 4. The terminal output is shown live in the task's view. Colours, `\r` progress bars and
    tqdm all work. The user can send the task to the background and keep editing.
