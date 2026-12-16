@@ -823,6 +823,17 @@ impl SeqEditor {
         true
     }
 
+    /// Copy the translation of CDS/ORF feature `ix`, without its closing stop.
+    fn copy_translation(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(f) = self.doc.features.get(ix) else { return };
+        let mut protein = genetic_code::translate(&self.doc.seq, f).0;
+        if protein.last() == Some(&b'*') {
+            protein.pop();
+        }
+        self.message = Some(format!("Copied {} aa · {}", thousands(protein.len()), f.label).into());
+        cx.write_to_clipboard(ClipboardItem::new_string(String::from_utf8_lossy(&protein).into_owned()));
+    }
+
     /// Replace the selection (or insert at the cursor) with the clipboard's bases.
     fn paste(&mut self, cx: &mut Context<Self>) {
         let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) else { return };
@@ -1076,14 +1087,27 @@ impl SeqEditor {
             }
             items.push(separator().into_any_element());
         }
+        let translatable = menu
+            .feature
+            .and_then(|fi| self.doc.features.get(fi))
+            .is_some_and(|f| genetic_code::is_coding(&f.kind) && f.strand != 0);
         items.extend(if menu.selection {
-            vec![
+            let mut v = vec![
                 command("menu-copy", "Copy", "Ctrl+C", true, |this, _, _, cx| {
                     this.copy(false, cx);
                 }),
                 command("menu-copy-rc", "Copy Reverse Complement", "Ctrl+Shift+C", true, |this, _, _, cx| {
                     this.copy(true, cx);
                 }),
+            ];
+            if translatable {
+                v.push(command("menu-copy-aa", "Copy Translation", "Protein", true, |this, m, _, cx| {
+                    if let Some(ix) = m.feature {
+                        this.copy_translation(ix, cx);
+                    }
+                }));
+            }
+            v.extend([
                 command("menu-paste", "Paste", "Ctrl+V", !locked, |this, _, _, cx| this.paste(cx)),
                 command("menu-delete", "Delete", "Del", !locked, |this, _, _, cx| {
                     if this.selection_editable(cx) {
@@ -1102,7 +1126,8 @@ impl SeqEditor {
                     this.primer_from_selection(false, cx)
                 }),
                 command("menu-blast", "BLAST…", "Search NCBI", true, |this, _, _, cx| this.blast(cx)),
-            ]
+            ]);
+            v
         } else {
             let circular = self.doc.circular;
             let movable = !locked && self.head > 0 && self.head < self.doc.len();
@@ -1901,11 +1926,9 @@ impl SeqEditor {
                 if self.doc.locked { " · locked" } else { "" }
             )))
             .child(div().flex_1())
-            .child(div().text_xs().text_color(theme::muted_text()).child(if self.doc.locked {
-                "Locked · unlock in Sequence Info to edit"
-            } else {
-                "Type A/C/G/T to edit · Ctrl+Shift+C copies reverse complement"
-            }))
+            .when(self.doc.locked, |d| {
+                d.child(div().text_xs().text_color(theme::muted_text()).child("Locked · unlock in Sequence Info to edit"))
+            })
             .child(button("zoom-out", "−").on_click(cx.listener(|this, _, _, cx| this.zoom(-1.0, cx))))
             .child(button("zoom-in", "+").on_click(cx.listener(|this, _, _, cx| this.zoom(1.0, cx))))
     }
